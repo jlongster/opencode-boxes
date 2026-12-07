@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { compareSortKeys, isMasterBox, rankBoxes, scoreRepoOnBox } from "./rank.ts"
+import { compareSortKeys, countFreeWorkersBySize, isMasterBox, rankBoxes, scoreRepoOnBox } from "./rank.ts"
+import { classifyBoxSize, resolveRequestSize } from "./types.ts"
 import type {
   BoxCandidate,
   BoxRow,
@@ -811,9 +812,20 @@ describe("randomised fleets (200 trials)", () => {
     // Exact unrounded load still orders admissible workers.
     expect(res.ranked.slice(0, 3).map((r) => r.box_key)).toEqual(["w0", "w1", "w2"])
 
-    // A job larger than the box ceiling stays inadmissible even at 0.0 load.
-    const tooBig = rankBoxes([idleZero], { est_cores: 5, now_ms: NOW })
+    // A job larger than the box ceiling stays inadmissible even at 0.0 load
+    // (3 cores on a 2-core box stays a small request: est_cores 5 would instead
+    // make it a large request and exclude the small box outright).
+    const twoCore = cand(box({ id: 1, key: "w0", cores: 2 }), sample({ box_id: 1, load1: 0.0 }))
+    const tooBig = rankBoxes([twoCore], { est_cores: 3, now_ms: NOW })
     expect(tooBig.ranked[0].admissible).toBe(false)
+
+    // est_cores 5 is a large request, so a 4-core box is out of its class.
+    const largeOnSmall = rankBoxes([idleZero], { est_cores: 5, now_ms: NOW })
+    expect(largeOnSmall.ranked).toHaveLength(0)
+    expect(largeOnSmall.excluded).toContainEqual({
+      box_key: "w0",
+      reason: "box is small (request requires large)",
+    })
   })
 })
 
@@ -836,7 +848,7 @@ describe("reserved capacity", () => {
       expect(result.ranked).toHaveLength(0)
       expect(result.excluded).toContainEqual({
         box_key: "only",
-        reason: "reserved for short work (1 free <= 1 reserved)",
+        reason: "reserved for short work (1 free large <= 1 reserved)",
       })
     }
 
@@ -845,7 +857,7 @@ describe("reserved capacity", () => {
     expect(pinned.ranked).toHaveLength(0)
     expect(pinned.excluded).toContainEqual({
       box_key: "only",
-      reason: "reserved for short work (1 free <= 1 reserved)",
+      reason: "reserved for short work (1 free large <= 1 reserved)",
     })
   })
 
@@ -874,5 +886,141 @@ describe("reserved capacity", () => {
       const result = rankBoxes([only], { ...request, reserved_free_boxes: 1, now_ms: NOW })
       expect(result.ranked.map((r) => r.box_key)).toEqual(["only"])
     }
+  })
+})
+
+/* ------------------------------------------------------------------ */
+/* Box sizes (small / large).                                          */
+/* ------------------------------------------------------------------ */
+
+function sizedBox(id: number, key: string, cores: number, ramGiB: number, over: Partial<BoxRow> = {}): BoxCandidate {
+  return cand(
+    box({ id, key, name: key, cores, ram_bytes: ramGiB * GIB, ...over }),
+    sample({ box_id: id, mem_total: ramGiB * GIB, mem_avail: ramGiB * GIB * 0.7 }),
+  )
+}
+
+describe("box size classification", () => {
+  test("classifies hardware at the cores/RAM thresholds", () => {
+    expect(classifyBoxSize(4, 8 * GIB)).toBe("small")
+    expect(classifyBoxSize(4, 16 * GIB)).toBe("small")
+    expect(classifyBoxSize(8, 16 * GIB)).toBe("large")
+    // 15.6 GiB of usable RAM still counts as a nominal 16 GiB large box.
+    expect(classifyBoxSize(8, 15.6 * GIB)).toBe("large")
+    expect(classifyBoxSize(10, 16 * GIB)).toBe("large")
+    expect(classifyBoxSize(null, null)).toBe("small")
+    expect(classifyBoxSize(undefined, 64 * GIB)).toBe("small")
+    expect(classifyBoxSize(16, undefined)).toBe("small")
+  })
+
+  test("resolves a request's needed size", () => {
+    expect(resolveRequestSize({ size: "large" })).toBe("large")
+    expect(resolveRequestSize({ est_cores: 5 })).toBe("large")
+    expect(resolveRequestSize({ est_ram_mb: 6001 })).toBe("large")
+    expect(resolveRequestSize({ est_cores: 4 })).toBe("small")
+    expect(resolveRequestSize({ est_ram_mb: 6000 })).toBe("small")
+    expect(resolveRequestSize({})).toBe("small")
+  })
+})
+
+describe("box size placement", () => {
+  test("a small request prefers a free small box over a large one, even with higher repo affinity", () => {
+    const smallBox = sizedBox(61, "small-free", 4, 8)
+    const largeExact = cand(
+      box({ id: 62, key: "large-exact", name: "large-exact", cores: 8, ram_bytes: 16 * GIB }),
+      sample({ box_id: 62, mem_total: 16 * GIB }),
+      [alphaExact],
+    )
+
+    const result = rankBoxes([largeExact, smallBox], { repos: [reqs[0]], now_ms: NOW })
+    expect(result.ranked.map((r) => r.box_key)).toEqual(["small-free", "large-exact"])
+    expect(result.ranked[0].size).toBe("small")
+    expect(result.ranked[1].size).toBe("large")
+    // The small box wins on size even though the large one has 4-tier coverage.
+    expect(result.ranked[0].coverage[0]).toBe(0)
+    expect(result.ranked[1].coverage[0]).toBe(1)
+  })
+
+  test("a small request falls back to a large box only when no large request waits", () => {
+    const large = sizedBox(63, "large-free", 8, 16)
+
+    const fallback = rankBoxes([large], { kind: "test", now_ms: NOW })
+    expect(fallback.ranked.map((r) => r.box_key)).toEqual(["large-free"])
+
+    const held = rankBoxes([large], { kind: "test", large_waiter_pending: true, now_ms: NOW })
+    expect(held.ranked).toHaveLength(0)
+    expect(held.excluded).toContainEqual({
+      box_key: "large-free",
+      reason: "large box held for waiting large request",
+    })
+  })
+
+  test("a large request never lands on a small box and never falls back", () => {
+    const fleet = [sizedBox(64, "small-a", 4, 8), sizedBox(65, "large-a", 8, 16)]
+
+    for (const request of [{ size: "large" as const }, { est_cores: 5 }, { est_ram_mb: 6001 }]) {
+      const result = rankBoxes(fleet, { ...request, now_ms: NOW })
+      expect(result.ranked.map((r) => r.box_key)).toEqual(["large-a"])
+      expect(result.excluded).toContainEqual({
+        box_key: "small-a",
+        reason: "box is small (request requires large)",
+      })
+    }
+
+    const onlySmall = rankBoxes([sizedBox(66, "small-only", 4, 8)], { size: "large", now_ms: NOW })
+    expect(onlySmall.ranked).toHaveLength(0)
+    expect(onlySmall.excluded).toEqual([{ box_key: "small-only", reason: "box is small (request requires large)" }])
+  })
+})
+
+describe("per-size reserved capacity", () => {
+  test("long work is blocked per size and may fall back to the other size", () => {
+    const fleet = [sizedBox(70, "s1", 4, 8), sizedBox(71, "l1", 8, 16), sizedBox(72, "l2", 8, 16)]
+
+    // freeSmall = 1 <= 1 reserved, freeLarge = 2 > 1.
+    const longSmall = rankBoxes(fleet, { kind: "hunt", reserved_free_boxes: 1, now_ms: NOW })
+    expect(longSmall.ranked.map((r) => r.box_key)).toEqual(["l1", "l2"])
+    expect(longSmall.excluded).toContainEqual({
+      box_key: "s1",
+      reason: "reserved for short work (1 free small <= 1 reserved)",
+    })
+
+    // freeLarge = 1 <= 1: the only large box is reserved for short work.
+    const longLarge = rankBoxes([sizedBox(73, "l3", 8, 16)], {
+      size: "large",
+      kind: "hunt",
+      reserved_free_boxes: 1,
+      now_ms: NOW,
+    })
+    expect(longLarge.ranked).toHaveLength(0)
+    expect(longLarge.excluded).toEqual([
+      { box_key: "l3", reason: "reserved for short work (1 free large <= 1 reserved)" },
+    ])
+  })
+
+  test("when both sizes sit on the reserve a long request gets neither", () => {
+    const fleet = [sizedBox(74, "s2", 4, 8), sizedBox(75, "l4", 8, 16)]
+    const result = rankBoxes(fleet, { kind: "hunt", reserved_free_boxes: 1, now_ms: NOW })
+    expect(result.ranked).toHaveLength(0)
+    expect(result.excluded).toContainEqual({
+      box_key: "s2",
+      reason: "reserved for short work (1 free small <= 1 reserved)",
+    })
+    expect(result.excluded).toContainEqual({
+      box_key: "l4",
+      reason: "reserved for short work (1 free large <= 1 reserved)",
+    })
+  })
+
+  test("countFreeWorkersBySize ignores the request's size and pin", () => {
+    const fleet = [
+      sizedBox(76, "s3", 4, 8),
+      sizedBox(77, "l5", 8, 16),
+      cand(box({ id: 78, key: "busy", cores: 8, ram_bytes: 16 * GIB }), sample({ box_id: 78 }), [], [
+        task({ id: "busy-78", box_id: 78, box_key: "busy", mode: "exclusive" }),
+      ]),
+    ]
+    const pinnedLarge: PickRequest = { size: "large", box: "s3" }
+    expect(countFreeWorkersBySize(fleet, pinnedLarge, NOW)).toEqual({ small: 1, large: 1 })
   })
 })

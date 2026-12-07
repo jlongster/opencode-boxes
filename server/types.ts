@@ -261,6 +261,46 @@ export interface RepoMatchDetail {
   readonly needs_worktree: boolean
 }
 
+/**
+ * Hardware-derived worker size. A `large` box has at least 8 cores and 12,000
+ * MiB of RAM; everything else (including an unprobed box) is `small`.
+ */
+export type BoxSize = "small" | "large"
+/** A `large` box has at least this many cores. */
+export const LARGE_BOX_MIN_CORES = 8
+/** A `large` box has at least this much total RAM (tolerating kernel-reserved RAM below nominal 16 GiB). */
+export const LARGE_BOX_MIN_RAM_MB = 12_000
+/** A request estimating more than this many cores needs a `large` box. */
+export const LARGE_REQ_CORES_THRESHOLD = 4
+/** A request estimating more than this much RAM needs a `large` box. */
+export const LARGE_REQ_RAM_MB_THRESHOLD = 6_000
+
+/** Classify a box from its probed hardware, defaulting unprobed values to `small`. */
+export function classifyBoxSize(
+  cores: number | null | undefined,
+  ramBytes: number | null | undefined,
+): BoxSize {
+  const c = typeof cores === "number" && Number.isFinite(cores) ? cores : 0
+  const ramMb = typeof ramBytes === "number" && Number.isFinite(ramBytes) ? ramBytes / (1024 * 1024) : 0
+  return c >= LARGE_BOX_MIN_CORES && ramMb >= LARGE_BOX_MIN_RAM_MB ? "large" : "small"
+}
+
+/** The box size a request needs: explicit `size`, else inferred from its core/RAM estimate. */
+export function resolveRequestSize(req: Pick<PickRequest, "size" | "est_cores" | "est_ram_mb">): BoxSize {
+  if (req.size === "large") return "large"
+  if (typeof req.est_cores === "number" && Number.isFinite(req.est_cores) && req.est_cores > LARGE_REQ_CORES_THRESHOLD) {
+    return "large"
+  }
+  if (
+    typeof req.est_ram_mb === "number" &&
+    Number.isFinite(req.est_ram_mb) &&
+    req.est_ram_mb > LARGE_REQ_RAM_MB_THRESHOLD
+  ) {
+    return "large"
+  }
+  return "small"
+}
+
 export interface PickRequest {
   readonly title?: string
   readonly kind?: string
@@ -268,12 +308,16 @@ export interface PickRequest {
   readonly mode?: TaskMode
   readonly est_ram_mb?: number
   readonly est_cores?: number
+  /** Required box size; defaults to `small` (inferred `large` for est_cores > 4 or est_ram_mb > 6000). */
+  readonly size?: BoxSize
   readonly os?: string
   readonly arch?: string
   readonly tags?: readonly string[]
   readonly need_paired?: boolean
   /** Pin to a specific worker box key (still refuses master!). */
   readonly box?: string
+  /** Internal hint from broker: true when at least one large request is waiting in the queue. */
+  readonly large_waiter_pending?: boolean
   readonly caller_session?: string
   readonly caller_agent?: string
   /** Optional grace window in seconds between commands on a manual pick (default 900s = 15m). */
@@ -322,9 +366,11 @@ export interface BoxCandidate {
   readonly activeTasks: readonly TaskRow[]
 }
 
-/** 14-element lexicographic sort key (lower tuple wins). */
+/** 15-element lexicographic sort key (lower tuple wins). */
 export type SortKey = readonly [
   negAdmissible: number,
+  /** 1 when a small request sits on a large box it should only fall back to. */
+  sizePenalty: number,
   activeExclTasks: number,
   heavyLoadBand: number,
   activeRoTasks: number,
@@ -345,6 +391,8 @@ export interface RankedBox {
   readonly box_key: string
   readonly box_name: string
   readonly transport: BoxTransport
+  /** Probed hardware size of this box. */
+  readonly size?: BoxSize
   readonly admissible: boolean
   readonly admission_reasons: readonly string[]
   readonly active_excl_tasks: number
@@ -420,6 +468,8 @@ export interface WaitQueueEntry {
   readonly session_title: string | null
   readonly title: string
   readonly kind: string | null
+  /** The box size this waiter needs (`small` or `large`). */
+  readonly size: BoxSize
   readonly is_long: boolean
   readonly mode: TaskMode
   readonly enqueued_at_ms: number
@@ -455,6 +505,8 @@ export interface SnapshotBox {
   readonly arch: string | null
   readonly cores: number | null
   readonly ram_bytes: number | null
+  /** Probed hardware size: `large` needs >= 8 cores and >= 12,000 MiB RAM. */
+  readonly size?: BoxSize
   readonly max_slots: number
   readonly tags: readonly string[]
   readonly worker_version: string | null
@@ -504,6 +556,8 @@ export interface FleetSnapshot {
   readonly reserved_free_boxes?: number
   /** Workers that would count as free capacity right now. */
   readonly free_workers?: number
+  /** Free workers split by box size, for per-size reserved capacity. */
+  readonly free_workers_by_size?: { readonly small: number; readonly large: number }
 }
 
 export interface PluginOptions {

@@ -22,6 +22,7 @@ import type {
   TaskRow,
 } from "./server/types.ts"
 import { BoxesRpc } from "./server/rpc.ts"
+import { classifyBoxSize } from "./server/types.ts"
 
 const NAMESPACE = "boxes"
 const NAMESPACE_DESCRIPTION =
@@ -77,7 +78,11 @@ export function createToolDefinitions(broker: FleetBroker) {
         "OPENCODE_TASK_ID processes, run, and released after a 15-minute grace (boxes.run releases immediately). " +
         "Long work (kind hunt/long/campaign/fuzz/soak/benchmark, long: true, or est_duration_min >= 15) leaves the " +
         "reserved free workers for short work. Pass queue: true (or queue_wait_ms, alias wait_ms) to wait in the " +
-        "fair queue instead of failing when no box is free. Use dry_run to inspect the ranking without claiming.",
+        "fair queue instead of failing when no box is free. Use dry_run to inspect the ranking without claiming. " +
+        "size defaults to \"small\" (4 vCPU, 8 GB): agent edits, light tests, docs, single renders. Ask for " +
+        "\"large\" (8 vCPU, 16 GB; also inferred when est_cores > 4 or est_ram_mb > 6000): Rust/cargo and Swift " +
+        "builds, Tear campaigns, database (mysqld/clickhouse) validations, big browser/screenshot batches, " +
+        "anything needing more than 4 cores or 6 GB RAM.",
       options: { namespace: NAMESPACE, codemode: true },
       input: BoxesRpc.methods.pick.input,
       output: { type: "object" },
@@ -102,7 +107,11 @@ export function createToolDefinitions(broker: FleetBroker) {
         "Pick a worker box, start a shell command there, and briefly wait for short commands. " +
         "Returns exit code and an output tail when it finishes, or the running shell id and task id. " +
         "wait_ms is the command-exit wait; queue / queue_wait_ms wait in the fair queue for a box, and " +
-        "long / est_duration_min mark long work that leaves reserved capacity for short work.",
+        "long / est_duration_min mark long work that leaves reserved capacity for short work. " +
+        "size defaults to \"small\" (4 vCPU, 8 GB): agent edits, light tests, docs, single renders. Ask for " +
+        "\"large\" (8 vCPU, 16 GB; also inferred when est_cores > 4 or est_ram_mb > 6000): Rust/cargo and Swift " +
+        "builds, Tear campaigns, database (mysqld/clickhouse) validations, big browser/screenshot batches, " +
+        "anything needing more than 4 cores or 6 GB RAM.",
       options: { namespace: NAMESPACE, codemode: true },
       input: BoxesRpc.methods.run.input,
       output: { type: "object" },
@@ -492,6 +501,7 @@ function toPickRequest(input: any): PickRequest {
     "mode",
     "est_ram_mb",
     "est_cores",
+    "size",
     "os",
     "arch",
     "tags",
@@ -549,6 +559,7 @@ function compactBoxRow(box: BoxRow) {
     arch: box.arch,
     cores: box.cores,
     ram_bytes: box.ram_bytes,
+    size: classifyBoxSize(box.cores, box.ram_bytes),
     max_slots: box.max_slots,
     load_ceiling: box.load_ceiling,
     tags: box.tags,
@@ -624,6 +635,7 @@ function compactRanked(ranked: any) {
     box_key: ranked.box_key,
     box_name: ranked.box_name,
     transport: ranked.transport,
+    size: ranked.size,
     admissible: ranked.admissible,
     admission_reasons: ranked.admission_reasons,
     active_excl_tasks: ranked.active_excl_tasks,
@@ -662,6 +674,7 @@ async function listBoxes(broker: FleetBroker, historyLimit?: number) {
     interval_ms: snapshot.interval_ms,
     reserved_free_boxes: snapshot.reserved_free_boxes ?? 0,
     free_workers: snapshot.free_workers ?? 0,
+    free_workers_by_size: snapshot.free_workers_by_size ?? { small: 0, large: 0 },
     wait_queue: snapshot.wait_queue ?? [],
     boxes: snapshot.boxes.map((box) => ({
       id: box.id,
@@ -677,6 +690,7 @@ async function listBoxes(broker: FleetBroker, historyLimit?: number) {
       arch: box.arch,
       cores: box.cores,
       ram_bytes: box.ram_bytes,
+      size: box.size ?? classifyBoxSize(box.cores, box.latest?.mem_total ?? box.ram_bytes),
       ram_free_bytes: box.latest?.mem_avail ?? null,
       load1: box.load ?? box.latest?.load1 ?? null,
       free_ram_mb: box.free_ram_mb ?? null,

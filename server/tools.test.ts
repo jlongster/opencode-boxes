@@ -93,6 +93,7 @@ const SNAPSHOT = {
   polling: false,
   last_poll_at_ms: 2_900,
   interval_ms: 15_000,
+  free_workers_by_size: { small: 0, large: 1 },
   boxes: [
     {
       id: 1,
@@ -107,6 +108,7 @@ const SNAPSHOT = {
       arch: "x64",
       cores: 16,
       ram_bytes: 64 * GIB,
+      size: "large",
       max_slots: 4,
       tags: [],
       worker_version: null,
@@ -134,6 +136,7 @@ const SNAPSHOT = {
       arch: "arm64",
       cores: 12,
       ram_bytes: 32 * GIB,
+      size: "large",
       max_slots: 2,
       tags: ["darwin"],
       worker_version: "0.2.0",
@@ -266,6 +269,7 @@ function createFakeBroker() {
           box_key: "mac",
           box_name: "mac",
           transport: "paired",
+          size: "large",
           admissible: true,
           admission_reasons: [],
           active_excl_tasks: 1,
@@ -299,6 +303,7 @@ function createFakeBroker() {
             box_key: "mac",
             box_name: "mac",
             transport: "paired",
+            size: "large",
             admissible: true,
             admission_reasons: [],
             active_excl_tasks: 1,
@@ -421,10 +426,14 @@ describe("BoxesRpc definition", () => {
 
     const pickInput = BoxesRpc.methods.pick.input
     expect(pickInput.properties.repos.items.required).toEqual(["repo"])
+    expect(pickInput.properties.size.type).toBe("string")
+    expect(pickInput.properties.size.enum).toEqual(["small", "large"])
 
     const runInput = BoxesRpc.methods.run.input
     expect(runInput.required).toEqual(["command"])
     expect(runInput.properties.command.type).toBe("string")
+    expect(runInput.properties.size.type).toBe("string")
+    expect(runInput.properties.size.enum).toEqual(["small", "large"])
     expect(runInput.additionalProperties).toBe(false)
   })
 })
@@ -611,6 +620,8 @@ describe("Code Mode tools", () => {
     expect(worker.load1).toBe(2.5)
     expect(worker.hung_tasks).toBe(0)
     expect(worker.needs_clean).toBe(false)
+    expect(worker.size).toBe("large")
+    expect(result.output.free_workers_by_size).toEqual({ small: 0, large: 1 })
     expect(worker.dirty_reason).toBe(null)
     expect(worker.tasks[0].id).toBe("task-1")
     expect(worker.tasks[0].hung).toBe(false)
@@ -638,14 +649,20 @@ describe("Code Mode tools", () => {
     const { broker, calls } = createFakeBroker()
     const pick = createToolDefinitions(broker).find((definition) => definition.name === "pick")!
     const result = await (pick.execute as any)(
-      { title: "port feature", repos: [{ repo: "anomalyco/opencode", commit: "abcdef1", mode: "exclusive" }] },
+      {
+        title: "port feature",
+        repos: [{ repo: "anomalyco/opencode", commit: "abcdef1", mode: "exclusive" }],
+        size: "large",
+      },
       { sessionID: "ses_abc", agent: "build" },
     )
     expect(calls.pick[0].caller_session).toBe("ses_abc")
     expect(calls.pick[0].caller_agent).toBe("build")
     expect(calls.pick[0].repos[0].commit).toBe("abcdef1")
+    expect(calls.pick[0].size).toBe("large")
     expect(result.output.ok).toBe(true)
     expect(result.output.selected.box_key).toBe("mac")
+    expect(result.output.selected.size).toBe("large")
     expect(result.output.task.id).toBe("task-1")
     expect(result.content).toBe(JSON.stringify(result.output))
   })

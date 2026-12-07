@@ -33,19 +33,22 @@ import {
 } from "./cgroup.ts"
 import { buildTierBScript, cpuPercent, parseTierA, parseTierB, TIER_A_SCRIPT } from "./probes.ts"
 import type { TickBaseline, TierAResult } from "./probes.ts"
-import { countFreeWorkers, rankBoxes } from "./rank.ts"
+import { countFreeWorkersBySize, rankBoxes } from "./rank.ts"
 import { buildLegacyWorkerBusyScript, createDefaultTransport } from "./transport.ts"
 import type { BoxTransportRunner, ShellStatusInfo } from "./transport.ts"
 import {
+  classifyBoxSize,
   expandHomePath,
   isGcEnabled,
   isLongTaskRequest,
   isMasterBox,
   managedWorktreePath,
   normalizeRepoSlug,
+  resolveRequestSize,
 } from "./types.ts"
 import type {
   BoxRow,
+  BoxSize,
   BoxState,
   BoxTransport,
   CheckoutRow,
@@ -150,6 +153,8 @@ interface WaitQueueWaiter {
   readonly id: string
   readonly seq: number
   readonly request: PickRequest
+  /** Box size this waiter needs, resolved once at enqueue time. */
+  readonly size: BoxSize
   readonly sessionId: string | null
   readonly enqueuedAtMs: number
   readonly deadlineMs: number
@@ -430,7 +435,7 @@ export function createBroker(
   let waitSeq = 0
   /** Monotonic grant counter, used to rotate sessions fairly. */
   let grantSeq = 0
-  /** Last grant sequence per session; older grants go first. */
+  /** Last grant sequence per `(size, session)`; older grants go first within a size. */
   const lastGrantedSeq = new Map<string, number>()
 
   function emit(): void {
@@ -607,14 +612,17 @@ export function createBroker(
         load: latest?.load1 ?? null,
         free_ram_mb: latest?.mem_avail != null ? Math.round(latest.mem_avail / (1024 * 1024)) : null,
         claims: box.active_tasks.map((task) => ownerView(task, atMs)),
+        size: classifyBoxSize(box.cores, latest?.mem_total ?? box.ram_bytes),
       }
     })
+    const freeBySize = countFreeWorkersBySize(db.listCandidates(), {}, atMs)
     return {
       ...base,
       boxes,
       wait_queue: listWaitQueue(),
       reserved_free_boxes: reservedFreeBoxes,
-      free_workers: countFreeWorkers(db.listCandidates(), {}, atMs),
+      free_workers: freeBySize.small + freeBySize.large,
+      free_workers_by_size: freeBySize,
       poll_age_ms: pollAgeMs,
       poll_stalled: pollStalled,
       poll_stall_reason: pollStallReason,
@@ -1301,6 +1309,9 @@ export function createBroker(
       const { ranked, excluded } = rankBoxes(candidates, {
         ...request,
         reserved_free_boxes: request.reserved_free_boxes ?? reservedFreeBoxes,
+        // A small pick must not steal a free large box while a large request
+        // waits; a large pick ignores the hint (it only wants large boxes).
+        large_waiter_pending: request.large_waiter_pending ?? hasWaitingLargeRequest(atMs),
         now_ms: atMs,
       })
 
@@ -1416,11 +1427,33 @@ export function createBroker(
   /* Fair FIFO waiting queue                                                */
   /* ---------------------------------------------------------------------- */
 
-  /** Waiters in fair order: oldest grant first, then strict enqueue order. */
+  /**
+   * The last grant a session received for one box size. Fairness is per
+   * `(size, session)`, so a recent small grant never penalizes a session's
+   * large queue priority.
+   */
+  function lastGrantFor(size: BoxSize, sessionId: string | null): number {
+    if (!sessionId) return 0
+    return lastGrantedSeq.get(size + "\0" + sessionId) ?? 0
+  }
+
+  /** True while any unsettled waiter still needs a large box. */
+  function hasWaitingLargeRequest(atMs: number): boolean {
+    return waiters.some((w) => !w.settled && w.size === "large" && atMs < w.deadlineMs)
+  }
+
+  /**
+   * Fair order: waiting large requests before small ones (a freed large box
+   * goes to waiting large work first), then the oldest per-size grant, then
+   * strict enqueue order (anonymous waiters are plain FIFO).
+   */
   function fairOrder(): WaitQueueWaiter[] {
     return [...waiters].sort((a, b) => {
-      const grantedA = a.sessionId ? (lastGrantedSeq.get(a.sessionId) ?? 0) : 0
-      const grantedB = b.sessionId ? (lastGrantedSeq.get(b.sessionId) ?? 0) : 0
+      const sizeA = a.size === "large" ? 0 : 1
+      const sizeB = b.size === "large" ? 0 : 1
+      if (sizeA !== sizeB) return sizeA - sizeB
+      const grantedA = lastGrantFor(a.size, a.sessionId)
+      const grantedB = lastGrantFor(b.size, b.sessionId)
       if (grantedA !== grantedB) return grantedA - grantedB
       return a.seq - b.seq
     })
@@ -1437,6 +1470,7 @@ export function createBroker(
         session_title: sessionId ? (sessionTitleCache.get(sessionId) ?? null) : null,
         title: waiter.request.title ?? "",
         kind: waiter.request.kind ?? null,
+        size: waiter.size,
         is_long: isLongTaskRequest(waiter.request),
         mode: waiter.request.mode ?? "exclusive",
         enqueued_at_ms: waiter.enqueuedAtMs,
@@ -1488,7 +1522,7 @@ export function createBroker(
         if (!result.ok) continue
         settleWaiter(waiter, { ...result, queued_wait_ms: Math.max(0, now() - waiter.enqueuedAtMs) })
         grantSeq += 1
-        if (waiter.sessionId) lastGrantedSeq.set(waiter.sessionId, grantSeq)
+        if (waiter.sessionId) lastGrantedSeq.set(waiter.size + "\0" + waiter.sessionId, grantSeq)
         granted = true
         break
       }
@@ -1515,6 +1549,7 @@ export function createBroker(
         id: nextId("wait"),
         seq: ++waitSeq,
         request,
+        size: resolveRequestSize(request),
         sessionId: request.caller_session ?? null,
         enqueuedAtMs,
         deadlineMs: enqueuedAtMs + waitMs,

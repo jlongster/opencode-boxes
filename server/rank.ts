@@ -3,19 +3,21 @@
  *
  * The ranker answers one question: which box gets this task fastest without
  * clobbering anyone else's checkout? It does that in strict tiers, encoded as a
- * 14-element lexicographic sort key (lower wins):
+ * 15-element lexicographic sort key (lower wins):
  *
  *   1. admissible (hard gates: slots, RAM reserve, PSI, disk, load ceiling)
- *   2. active exclusive tasks, heavy-load band
- *   3. active readonly tasks
- *   4. multi-repo commit coverage, cumulative C4 >= C3 >= C2 >= C1
- *   5. effective normalized load, cpu%, free RAM, free disk
- *   6. transport preference (ssh last), then box id for a total order
+ *   2. size fallback penalty (a small request only falls back to a large box)
+ *   3. active exclusive tasks, heavy-load band
+ *   4. active readonly tasks
+ *   5. multi-repo commit coverage, cumulative C4 >= C3 >= C2 >= C1
+ *   6. effective normalized load, cpu%, free RAM, free disk
+ *   7. transport preference (ssh last), then box id for a total order
  *
  * Nothing here touches the network, the filesystem or the clock: "now" comes
  * from the request so results are reproducible in tests.
  */
 import {
+  classifyBoxSize,
   commitMatches,
   DEFAULT_RAM_RESERVE_RATIO,
   defaultLoadCeiling,
@@ -26,10 +28,12 @@ import {
   MIN_DISK_FREE_BYTES,
   MIN_RAM_RESERVE_BYTES,
   normalizeRepoSlug,
+  resolveRequestSize,
   STALE_AFTER_MS,
 } from "./types.ts"
 import type {
   BoxCandidate,
+  BoxSize,
   CheckoutRow,
   ExcludedBox,
   PickRequest,
@@ -200,6 +204,15 @@ function exclusionReason(
   if (box.needs_clean === 1) {
     return "box needs cleanup" + (box.dirty_reason ? " (" + box.dirty_reason + ")" : "")
   }
+  // Size is a hard capability gate: a large request never silently lands on a
+  // small box, and a small request only falls back to a large box when no large
+  // request is waiting for it.
+  const reqSize = resolveRequestSize(request)
+  const boxSize = classifyBoxSize(box.cores, candidate.latest?.mem_total ?? box.ram_bytes)
+  if (reqSize === "large" && boxSize !== "large") return "box is small (request requires large)"
+  if (reqSize === "small" && boxSize === "large" && request.large_waiter_pending === true) {
+    return "large box held for waiting large request"
+  }
   // Exclusive tasks never share a box, however many cores it has: a second one
   // here would clobber the first one's checkout and its CPU/memory budget.
   // Readonly work may still share with any task, subject to checkout locks.
@@ -250,6 +263,10 @@ function rankCandidate(
   // Exclusion already guarantees a sample, but narrow for the type checker.
   const latest = candidate.latest!
   const tasks = candidate.activeTasks
+  const boxSize: BoxSize = classifyBoxSize(box.cores, latest.mem_total ?? box.ram_bytes)
+  const reqSize: BoxSize = resolveRequestSize(request)
+  // A small request only falls back to a large box: rank a free small box first.
+  const sizePenalty = reqSize === "small" && boxSize === "large" ? 1 : 0
 
   const cores = Math.max(1, box.cores ?? 1)
   const maxSlots = box.max_slots ?? defaultSlots(box.cores)
@@ -336,6 +353,7 @@ function rankCandidate(
 
   const sort_key: SortKey = [
     admissible ? -1 : 0,
+    sizePenalty,
     activeExclTasks,
     normLoadEff >= HEAVY_LOAD_RATIO ? 1 : 0,
     activeRoTasks,
@@ -374,6 +392,7 @@ function rankCandidate(
     box_key: box.key,
     box_name: box.name,
     transport: box.transport,
+    size: boxSize,
     admissible,
     admission_reasons,
     active_excl_tasks: activeExclTasks,
@@ -402,16 +421,17 @@ export function compareSortKeys(a: SortKey, b: SortKey): number {
 }
 
 /**
- * How many workers count as free capacity right now: non-master, active,
- * inside the freshness window, clean, no active exclusive task, and matching
- * the request's static constraints. Reserved capacity is measured with it.
+ * Free workers split by box size: non-master, active, inside the freshness
+ * window, clean, no active exclusive task, and matching the request's static
+ * constraints. `request.size` and `request.box` are ignored so both buckets
+ * measure real capacity. Per-size reserved capacity is measured with it.
  */
-export function countFreeWorkers(
+export function countFreeWorkersBySize(
   candidates: readonly BoxCandidate[],
   request: PickRequest,
   nowMs: number = request.now_ms ?? Date.now(),
-): number {
-  let free = 0
+): { small: number; large: number } {
+  const bySize = { small: 0, large: 0 }
   for (const candidate of candidates) {
     const box = candidate.box
     if (isMasterBox(box)) continue
@@ -422,9 +442,23 @@ export function countFreeWorkers(
     if (request.os && normalizeOs(box.os) !== normalizeOs(request.os)) continue
     if (request.arch && normalizeArch(box.arch) !== normalizeArch(request.arch)) continue
     if (request.need_paired && box.transport !== "paired") continue
-    free += 1
+    const size = classifyBoxSize(box.cores, candidate.latest?.mem_total ?? box.ram_bytes)
+    bySize[size] += 1
   }
-  return free
+  return bySize
+}
+
+/**
+ * How many workers count as free capacity right now (both sizes together).
+ * Reserved capacity is measured with it.
+ */
+export function countFreeWorkers(
+  candidates: readonly BoxCandidate[],
+  request: PickRequest,
+  nowMs: number = request.now_ms ?? Date.now(),
+): number {
+  const bySize = countFreeWorkersBySize(candidates, request, nowMs)
+  return bySize.small + bySize.large
 }
 
 /**
@@ -432,9 +466,10 @@ export function countFreeWorkers(
  * Busy/loaded boxes are NOT excluded: they remain ranked with admissible=false,
  * so ranked[0] is still the best worker when the whole fleet is busy.
  *
- * Long work additionally respects reserved capacity: when free workers are at
- * or below `reserved_free_boxes`, no long request may take one. Short work is
- * never blocked by the reserve, and a pinned box cannot bypass it.
+ * Long work additionally respects reserved capacity per box size: when a
+ * size's free workers are at or below `reserved_free_boxes`, no long request
+ * may take one of that size (it may still fall back to the other size). Short
+ * work is never blocked by the reserve, and a pinned box cannot bypass it.
  */
 export function rankBoxes(candidates: readonly BoxCandidate[], request: PickRequest): RankResult {
   const nowMs = request.now_ms ?? Date.now()
@@ -455,12 +490,22 @@ export function rankBoxes(candidates: readonly BoxCandidate[], request: PickRequ
 
   const reserved = Math.max(0, Math.floor(request.reserved_free_boxes ?? 0))
   if (reserved > 0 && isLongTaskRequest(request)) {
-    const freeWorkers = countFreeWorkers(candidates, request, nowMs)
-    if (freeWorkers <= reserved) {
-      const reason = "reserved for short work (" + freeWorkers + " free <= " + reserved + " reserved)"
-      for (const entry of ranked) excluded.push({ box_key: entry.box_key, reason })
-      ranked.length = 0
+    // The reserve is per size: a small request blocked from the last free
+    // small box may still take a surplus large one, and vice versa.
+    const freeBySize = countFreeWorkersBySize(candidates, request, nowMs)
+    const kept: RankedBox[] = []
+    for (const entry of ranked) {
+      const size: BoxSize = entry.size ?? "small"
+      if (freeBySize[size] <= reserved) {
+        excluded.push({
+          box_key: entry.box_key,
+          reason: "reserved for short work (" + freeBySize[size] + " free " + size + " <= " + reserved + " reserved)",
+        })
+      } else {
+        kept.push(entry)
+      }
     }
+    ranked.splice(0, ranked.length, ...kept)
   }
 
   return { ranked, excluded }

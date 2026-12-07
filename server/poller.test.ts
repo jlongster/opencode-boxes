@@ -2195,3 +2195,167 @@ describe("poller liveness", () => {
     rmSync(dir, { recursive: true, force: true })
   })
 })
+
+describe("box sizes", () => {
+  interface SizeSpec {
+    cores: number
+    ramGiB: number
+  }
+
+  function sizedTierA(spec: SizeSpec, key: string): string {
+    return [
+      "os=Linux",
+      "arch=x86_64",
+      "cores=" + spec.cores,
+      "load1=0.4",
+      "load5=0.3",
+      "load15=0.2",
+      "cpu_active=200",
+      "cpu_total=2000",
+      "mem_total=" + Math.round(spec.ramGiB * 1024 * 1024 * 1024),
+      "mem_avail=" + Math.round(spec.ramGiB * 1024 * 1024 * 1024 * 0.7),
+      "mem_used=" + Math.round(spec.ramGiB * 1024 * 1024 * 1024 * 0.3),
+      "psi_some=0.1",
+      "psi_full=0.0",
+      "boot_id=boot-" + key,
+      "machine_uid=uid-" + key,
+      "disk_total=400000000000",
+      "disk_free=250000000000",
+      "ext_claims=0",
+    ].join("\n")
+  }
+
+  async function sizedBroker(sizes: Record<string, SizeSpec>) {
+    const db = openDb()
+    const transport: BoxTransportRunner = {
+      async getServerInfo() {
+        return { hostname: "fleet-host" }
+      },
+      async listPairedMachines() {
+        return []
+      },
+      async runOnBox(box, script) {
+        if (script.includes("emit_repo")) return ""
+        return sizedTierA(sizes[box.key] ?? { cores: 8, ramGiB: 16 }, box.key)
+      },
+    }
+    const broker = createBroker({ db, transport, poll: false })
+    for (const key of Object.keys(sizes)) {
+      broker.register({ key, name: key, transport: "ssh", address: key + ".example.ts.net" })
+    }
+    await broker.refresh({ repos: false })
+    return { broker, db }
+  }
+
+  async function freeTask(broker: ReturnType<typeof createBroker>, taskId: string): Promise<void> {
+    const released = broker.release(taskId, { status: "done" })
+    expect(released).not.toBeNull()
+    await broker.cleanupTask?.(released!.box_key, released!.id)
+  }
+
+  test("snapshot reports each box's size and free workers per size", async () => {
+    const { broker } = await sizedBroker({
+      small1: { cores: 4, ramGiB: 8 },
+      large1: { cores: 8, ramGiB: 16 },
+    })
+
+    const snapshot = broker.getSnapshot()
+    const byKey = Object.fromEntries(snapshot.boxes.map((box) => [box.key, box]))
+    expect(byKey.small1.size).toBe("small")
+    expect(byKey.large1.size).toBe("large")
+    // The master is probed too (never selectable, but still reported with its size).
+    expect(byKey.local.size).toBe("large")
+    expect(snapshot.free_workers_by_size).toEqual({ small: 1, large: 1 })
+    expect(snapshot.free_workers).toBe(2)
+  })
+
+  test("freeing a large box grants waiting large work before waiting small work", async () => {
+    const { broker } = await sizedBroker({
+      s1: { cores: 4, ramGiB: 8 },
+      l1: { cores: 8, ramGiB: 16 },
+    })
+
+    const heldSmall = broker.pick({ title: "hold small", caller_session: "ses_hold_small", box: "s1" })
+    const heldLarge = broker.pick({ title: "hold large", caller_session: "ses_hold_large", box: "l1" })
+    expect(heldSmall.ok).toBe(true)
+    expect(heldLarge.ok).toBe(true)
+
+    const largeWait = broker.pickOrWait({
+      title: "large waiter",
+      size: "large",
+      caller_session: "ses_large",
+      queue: true,
+      queue_wait_ms: 60_000,
+    })
+    const smallWait = broker.pickOrWait({
+      title: "small waiter",
+      caller_session: "ses_small",
+      queue: true,
+      queue_wait_ms: 60_000,
+    })
+
+    // Large requests are listed (and tried) before small ones.
+    expect(broker.listWaitQueue().map((entry) => [entry.title, entry.size])).toEqual([
+      ["large waiter", "large"],
+      ["small waiter", "small"],
+    ])
+
+    await freeTask(broker, heldLarge.task!.id)
+
+    const largeGrant = await largeWait
+    expect(largeGrant.ok).toBe(true)
+    expect(largeGrant.box).toBe("l1")
+
+    // The small waiter could not steal the freed large box.
+    expect(broker.listWaitQueue().map((entry) => entry.title)).toEqual(["small waiter"])
+
+    broker.stop()
+    const smallGrant = await smallWait
+    expect(smallGrant.ok).toBe(false)
+    expect(smallGrant.reason).toBe("broker stopped")
+  })
+
+  test("a recent small grant never penalizes a session's large fairness", async () => {
+    const { broker } = await sizedBroker({
+      s1: { cores: 4, ramGiB: 8 },
+      l1: { cores: 8, ramGiB: 16 },
+      l2: { cores: 8, ramGiB: 16 },
+    })
+
+    // ses_b gets an early large grant, then ses_a a small one: per-size
+    // fairness must ignore ses_a's small grant when both queue for large.
+    const heldL1 = broker.pick({ title: "hold l1", caller_session: "ses_b", box: "l1" })
+    const heldS1 = broker.pick({ title: "hold s1", caller_session: "ses_a", box: "s1" })
+    const heldL2 = broker.pick({ title: "hold l2", caller_session: "ses_c", box: "l2" })
+    expect(heldL1.ok).toBe(true)
+    expect(heldS1.ok).toBe(true)
+    expect(heldL2.ok).toBe(true)
+
+    const aWait = broker.pickOrWait({
+      title: "a large",
+      size: "large",
+      caller_session: "ses_a",
+      queue: true,
+      queue_wait_ms: 60_000,
+    })
+    const bWait = broker.pickOrWait({
+      title: "b large",
+      size: "large",
+      caller_session: "ses_b",
+      queue: true,
+      queue_wait_ms: 60_000,
+    })
+
+    expect(broker.listWaitQueue().map((entry) => entry.title)).toEqual(["a large", "b large"])
+
+    await freeTask(broker, heldL2.task!.id)
+    const granted = await aWait
+    expect(granted.ok).toBe(true)
+    expect(granted.box).toBe("l2")
+
+    broker.stop()
+    const skipped = await bWait
+    expect(skipped.ok).toBe(false)
+    expect(skipped.reason).toBe("broker stopped")
+  })
+})

@@ -88,6 +88,15 @@ export const BoxesRpc = {
           mode: { type: "string", enum: TASK_MODES },
           est_ram_mb: { type: "number" },
           est_cores: { type: "number" },
+          size: {
+            type: "string",
+            enum: ["small", "large"],
+            description:
+              "Required box size. Default \"small\" (4 vCPU, 8 GB): agent edits, light tests, docs, single renders. " +
+              "Ask for \"large\" (8 vCPU, 16 GB; also inferred when est_cores > 4 or est_ram_mb > 6000): Rust/cargo " +
+              "and Swift builds, Tear campaigns, database (mysqld/clickhouse) validations, big browser/screenshot " +
+              "batches, anything needing more than 4 cores or 6 GB RAM.",
+          },
           os: { type: "string" },
           arch: { type: "string" },
           tags: { type: "array", items: { type: "string" } },
@@ -147,6 +156,15 @@ export const BoxesRpc = {
           mode: { type: "string", enum: TASK_MODES },
           est_ram_mb: { type: "number" },
           est_cores: { type: "number" },
+          size: {
+            type: "string",
+            enum: ["small", "large"],
+            description:
+              "Required box size. Default \"small\" (4 vCPU, 8 GB): agent edits, light tests, docs, single renders. " +
+              "Ask for \"large\" (8 vCPU, 16 GB; also inferred when est_cores > 4 or est_ram_mb > 6000): Rust/cargo " +
+              "and Swift builds, Tear campaigns, database (mysqld/clickhouse) validations, big browser/screenshot " +
+              "batches, anything needing more than 4 cores or 6 GB RAM.",
+          },
           os: { type: "string" },
           arch: { type: "string" },
           tags: { type: "array", items: { type: "string" } },
