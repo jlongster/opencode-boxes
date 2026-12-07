@@ -553,6 +553,8 @@ export function createBroker(
       status: task.status,
       owner_session: sessionId,
       owner_session_title: sessionId ? (sessionTitleCache.get(sessionId) ?? null) : null,
+      created_at_ms: task.created_at_ms,
+      claimed_sec: Math.max(0, Math.floor((atMs - task.created_at_ms) / 1000)),
       idle_sec: Math.max(0, Math.floor((atMs - Math.max(task.heartbeat_at_ms, task.created_at_ms)) / 1000)),
       hung: task.hung_since_ms != null,
       hung_reason: task.hung_reason,

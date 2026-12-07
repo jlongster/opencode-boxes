@@ -502,6 +502,10 @@ export interface TaskOwnerView {
   readonly owner_session: string | null
   readonly owner_session_title: string | null
   readonly idle_sec: number
+  /** When the claim was created. */
+  readonly created_at_ms?: number
+  /** Age of the claim in whole seconds at snapshot time. */
+  readonly claimed_sec?: number
   readonly hung: boolean
   readonly hung_reason: string | null
 }
