@@ -192,6 +192,27 @@ The 15 s Tier A poll is what makes a box online and pickable, so a poller that s
   - `boxes.run` wraps commands directly before `POST /api/shell`.
   - Regular `tools.shell({ workdir: "worker-N:..." })` calls during a manual `pick` are wrapped via `ctx.tool.hook("execute.before")` when the plugin matches the session (or ancestor) to an active lease on `worker-N`. (Requires zero changes to `opencode-worker`.)
 
+
+## Box Sizes (`small` / `large`)
+
+Worker sizes are derived automatically from probed hardware (never a hand-kept list):
+
+- **`large` box:** `cores >= 8` **and** total RAM `>= 12,000 MiB` (e.g. 8 vCPU / 16 GB exe.dev VMs and 10-core / 16 GB Macs, tolerating kernel-reserved RAM below nominal 16 GiB).
+- **`small` box:** everything else (including 4 vCPU / 8 GB VMs, unresized 4 vCPU / 16 GB VMs, and unprobed boxes until telemetry reports `>= 8` cores and `>= 12,000 MiB` RAM).
+
+Request classification (`pick` / `run` accept `size?: "small" | "large"`, **default `"small"`**):
+
+- **`large` request:** `size: "large"`, **or** `est_cores > 4`, **or** `est_ram_mb > 6000`. Use for Rust/cargo and Swift builds, Tear campaigns, database (`mysqld`/`clickhouse`) validations, big browser/screenshot batches, or anything needing more than 4 cores or 6 GB RAM.
+- **`small` request:** everything else (agent edits, light tests, docs, single renders).
+
+Placement, reserved capacity, and queueing rules:
+
+- **`large` requests only get `large` boxes.** `small` boxes are hard-excluded (`"box is small (request requires large)"`); a `large` request never silently lands on a `small` box. With `queue: true` / `queue_wait_ms` / `wait_ms`, it waits in the fair `large` queue until a `large` box frees.
+- **`small` requests prefer `small` boxes.** When a `small` box is eligible, it always ranks ahead of `large` boxes. A `small` request may fall back to a free `large` box **only** when no `small` box is free **and** no `large` request is waiting in the queue (otherwise `large` boxes are held with `"large box held for waiting large request"`).
+- **Per-size reserved capacity:** `reserved_free_boxes` (default `1`) is enforced independently per box size. A long exclusive request cannot take a box of size `S` when `free_workers_by_size[S] <= reserved_free_boxes`. Short requests can take the last free box of their eligible size(s) (subject to not stealing a `large` box from a waiting `large` request).
+- **Per-size fair FIFO waiting queue:** round-robin fairness (`lastGrantedSeq`) is tracked per `(size, session)` so grants of one size never penalize a session's fairness in the other size. On every drain, waiting `large` requests are tried before `small` requests so freed `large` boxes go to waiting `large` work first.
+- **`boxes.list`:** reports `size` (`"small" | "large"`) on each box, `size` on each `wait_queue` entry, and top-level `free_workers_by_size: { small, large }` alongside total `free_workers`.
+
 ## Tear Model Invariants (`mbt/fleet.tear.ts`)
 
 Standing rule: every box-tool bug becomes a named invariant checked after every step in `mbt/fleet.tear.ts` with a planted bug proving the invariant catches it.
@@ -229,3 +250,6 @@ Standing rule: every box-tool bug becomes a named invariant checked after every 
 | 29 | `stuck-probe-evicted` | A Tier A probe wedged in `inFlightA` past `POLL_STALL_AFTER_MS` (45 s) is aborted and evicted so periodic polling advances `last_poll_at_ms`. | `stuck-probe-blocks-poller` |
 | 30 | `claim-key-live-and-matching` | `pick` never returns a finished task for a reused `claim_key`, and never returns a live claim on a different box than pinned (`diagrams` `worker-5`/`worker-13` incident). | `reuse-finished-claim-key` |
 | 31 | `pick-box-matches-committed-task` | Every non-`dry_run` `ok: true` `pick` (including concurrent `BurstPick`) reports `box`, `task.box_key`, and `selected.box_key` matching the committed live `_fleet_task` row, with pairwise-distinct exclusive boxes (`diagrams` `worker-5`/`worker-11` incident). | `pick-reports-wrong-box` |
+| 32 | `large-never-on-small` | A `large` request (`size: "large"`, `est_cores > 4`, or `est_ram_mb > 6000`) never lands on a `small` box (box sizes feature). | `large-picks-small-box` |
+| 33 | `small-never-blocks-waiting-large` | A `small` request prefers free `small` boxes over `large` ones and never takes a `large` box while a `large` request is waiting in the queue (box sizes feature). | `small-steals-large-from-waiter` |
+| 34 | `per-size-queue-fairness` | Wait queue round-robin fairness operates independently per size (`small` vs `large`), and `boxes.list` `size` + `free_workers_by_size` match probed hardware & SQLite (box sizes feature). | `cross-size-queue-unfair` |
