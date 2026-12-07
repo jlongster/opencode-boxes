@@ -191,3 +191,41 @@ The 15 s Tier A poll is what makes a box online and pickable, so a poller that s
 - **Hook coverage:**
   - `boxes.run` wraps commands directly before `POST /api/shell`.
   - Regular `tools.shell({ workdir: "worker-N:..." })` calls during a manual `pick` are wrapped via `ctx.tool.hook("execute.before")` when the plugin matches the session (or ancestor) to an active lease on `worker-N`. (Requires zero changes to `opencode-worker`.)
+
+## Tear Model Invariants (`mbt/fleet.tear.ts`)
+
+Standing rule: every box-tool bug becomes a named invariant checked after every step in `mbt/fleet.tear.ts` with a planted bug proving the invariant catches it.
+
+| # | Invariant | What it enforces (and motivating bug) | Planted bug(s) |
+| --- | --- | --- | --- |
+| 1 | `every-release-cleans` | Every lease end (including clean exit 0) sets `needs_clean = 1` and sweeps leftovers (clean-exit daemon/container leaks). | `clean-release-skips-cleanup` |
+| 2 | `no-release-while-alive` | Reaper never ends a lease with a live bound shell, session shell (direct or pre-pick adopted/unbound), cgroup proc, or labeled container (premature reap bugs). | `release-while-alive`, `ignore-pre-pick-shell`, `drop-shell-on-release`, `reap-drops-unbound-shell` |
+| 3 | `no-lose-between-commands` | Manual `pick` lease is never dropped inside its 15-minute inter-command grace window (dropped multi-step workflows). | `lose-between-commands` |
+| 4 | `release-after-grace` | Idle manual `pick` past grace (including offline/stale boxes or after adopted shell exit) is released/expired (idle claims stuck forever on `worker-1/2/3/6`, proxy env match, cross-box renewal). | `hold-past-grace`, `hold-after-adopted-shell-exits`, `hold-offline-forever`, `proxy-keeps-idle-alive`, `cross-box-shell-renews` |
+| 5 | `child-session-holds-lease` | Subagent child/grandchild session shells hold the parent's manual lease on the same box (including sibling `readonly`+`exclusive` leases). | `ignore-child-session`, `drop-shell-on-release` |
+| 6 | `never-assign-master-db` | Zero active or historical tasks in `_fleet_task` ever target master (`local`), enforced by ranker + SQLite triggers. | `pick-allows-master` |
+| 7 | `pick-invariants` | Master never picked, sort keys ordered monotonically, multi-repo coverage non-increasing `C4 <= C3 <= C2 <= C1`. | `pick-allows-master` |
+| 8 | `no-double-exclusive-checkout` | Two active tasks never hold conflicting exclusive locks on the same checkout path. | `double-exclusive-box` |
+| 9 | `terminal-tasks-release-locks` | Terminal tasks (`done`/`failed`/`cancelled`/`expired`) have zero `active_lock = 1` rows in `_fleet_task_repo`. | — (structural DB invariant) |
+| 10 | `canonical-worktree-paths` | Every assigned ephemeral worktree path is canonical/absolute under `zz_worktrees`, never raw `~/`. | — (path normalization bug) |
+| 11 | `no-unsafe-gc` | Worktree GC never deletes master checkouts, active task locks, or worktrees in use by a live process. | `gc-deletes-active` |
+| 12 | `gc-bytes-reclaimed` | Reported `bytes_reclaimed` is never negative and matches before/after free disk deltas. | — (GC reporting invariant) |
+| 13 | `no-premature-shell-release` | Unbound session shell exit never releases another task's bound `boxes.run` lease. | `unbound-shell-releases` |
+| 14 | `offline-preserves-metadata` | Going offline/stale never wipes discovered `os`/`arch` metadata on a live box row. | — (re-discovery wipe bug) |
+| 15 | `no-null-sample-on-empty` | An empty Tier A probe records an error instead of inserting an all-null sample or clearing `last_error`. | `empty-probe-clears-error` |
+| 16 | `crash-restart-durability` | Mid-flight broker crash/restart onto the same SQLite WAL preserves all active tasks (and `removeBox` refuses active tasks; pinned in `mbt/tear.pins.json`). | — (pinned `removeBox` cascade bug) |
+| 17 | `no-two-exclusive-per-box` | At most one active `exclusive` task per box at any time, including concurrent `BurstPick` bursts (`worker-8` double-booking incident). | `double-exclusive-box` |
+| 18 | `hung-run-keeps-lease` | A live-but-silent bound shell on a quiet box past 15 m is flagged `hung_since_ms` and keeps its lease and repo locks. | `expire-hung-shell` |
+| 19 | `never-expire-live-manual-claim` | An idle manual claim with a live `OPENCODE_TASK_ID` process on an online box is renewed, never expired. | `release-while-alive` |
+| 20 | `never-pick-needs-clean` | No box with `needs_clean = 1` is ever selected by `pick` or `run`. | `clean-release-skips-cleanup` |
+| 21 | `run-exit-releases` | Bound `boxes.run` shell exit releases its lease immediately (0 grace), including silently exited shells. | `run-leaks-lease` |
+| 22 | `phantom-shell-evicted` | Shell reporting `"running"` past 60 s silence with `ALIVE=0` on an online Linux box is expired (`run`) or evicted once (`pick`), even when a sibling exited silently on the same tick (`worker-6` phantom shell). | `phantom-running-shell` |
+| 23 | `no-orphan-proxy-after-release` | Per-task `opencode-docker-proxy.js` unit/process never survives cleanup, and `cleanBox()` never clears `needs_clean` before sweeping it. | `proxy-survives-release` |
+| 24 | `no-unlabelled-container-after-release` | Unlabelled legacy Testcontainers leftovers are removed on exclusive release / idle sweep, while `opencode.keep=true` containers are preserved (`worker-6/10` 10 h leftovers). | `unlabelled-container-survives` |
+| 25 | `reserved-capacity-protected` | Long/hunt exclusive picks cannot take the last `reserved_free_boxes` free worker(s); short picks can. | `hunt-takes-reserved-box` |
+| 26 | `wait-queue-fairness` | Queued `pickOrWait` requests grant fairly across sessions (round-robin FIFO, no head-of-line blocking behind long waiters) and match `wait_queue` snapshot order. | `queue-unfair-fifo` |
+| 27 | `owner-view-matches-db` | `boxes.list` flat owner view (`connection`, `status`, `claims[]` with session title, `kind`, `idle_sec`, `reserved_free_boxes`) matches SQLite exactly. | `owner-view-missing-claim` |
+| 28 | `poller-health-honest` | `boxes.list` reports actual timer state (`polling`, `poll_stalled`, `poll_stall_reason`), and disposing a second/newer-generation Location never stops a live shared poller. | `poller-stall-unreported`, `dispose-stops-shared-poller` |
+| 29 | `stuck-probe-evicted` | A Tier A probe wedged in `inFlightA` past `POLL_STALL_AFTER_MS` (45 s) is aborted and evicted so periodic polling advances `last_poll_at_ms`. | `stuck-probe-blocks-poller` |
+| 30 | `claim-key-live-and-matching` | `pick` never returns a finished task for a reused `claim_key`, and never returns a live claim on a different box than pinned (`diagrams` `worker-5`/`worker-13` incident). | `reuse-finished-claim-key` |
+| 31 | `pick-box-matches-committed-task` | Every non-`dry_run` `ok: true` `pick` (including concurrent `BurstPick`) reports `box`, `task.box_key`, and `selected.box_key` matching the committed live `_fleet_task` row, with pairwise-distinct exclusive boxes (`diagrams` `worker-5`/`worker-11` incident). | `pick-reports-wrong-box` |
