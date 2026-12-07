@@ -79,6 +79,9 @@ export function createToolDefinitions(broker: FleetBroker) {
         "Long work (kind hunt/long/campaign/fuzz/soak/benchmark, long: true, or est_duration_min >= 15) leaves the " +
         "reserved free workers for short work. Pass queue: true (or queue_wait_ms, alias wait_ms) to wait in the " +
         "fair queue instead of failing when no box is free. Use dry_run to inspect the ranking without claiming. " +
+        "A pinned pick (box: \"worker-1\") whose size or est_cores/est_ram_mb exceeds that box's hardware fails " +
+        "fast and is never queued: it returns ok: false, unsatisfiable: true, and a reason naming the box's real " +
+        "cores and RAM. " +
         "size defaults to \"small\" (4 vCPU, 8 GB): agent edits, light tests, docs, single renders. Ask for " +
         "\"large\" (8 vCPU, 16 GB; also inferred when est_cores > 4 or est_ram_mb > 6000): Rust/cargo and Swift " +
         "builds, Tear campaigns, database (mysqld/clickhouse) validations, big browser/screenshot batches, " +
@@ -108,6 +111,8 @@ export function createToolDefinitions(broker: FleetBroker) {
         "Returns exit code and an output tail when it finishes, or the running shell id and task id. " +
         "wait_ms is the command-exit wait; queue / queue_wait_ms wait in the fair queue for a box, and " +
         "long / est_duration_min mark long work that leaves reserved capacity for short work. " +
+        "A pinned run whose size or est_cores/est_ram_mb exceeds the pinned box's hardware fails fast " +
+        "(ok: false, unsatisfiable: true, never queued) with the box's real cores and RAM. " +
         "size defaults to \"small\" (4 vCPU, 8 GB): agent edits, light tests, docs, single renders. Ask for " +
         "\"large\" (8 vCPU, 16 GB; also inferred when est_cores > 4 or est_ram_mb > 6000): Rust/cargo and Swift " +
         "builds, Tear campaigns, database (mysqld/clickhouse) validations, big browser/screenshot batches, " +
@@ -602,6 +607,7 @@ function compactPickResult(result: any) {
     ok: result.ok,
     box: result.task?.box_key ?? result.selected?.box_key ?? result.box ?? null,
     reason: result.reason,
+    unsatisfiable: Boolean(result.unsatisfiable),
     existing_claim: result.existing_claim ?? false,
     selected: result.selected ? compactRanked(result.selected) : null,
     task: result.task ? compactTask(result.task) : null,
@@ -624,6 +630,7 @@ function compactRunResult(result: RunResult) {
     output_tail: result.output_tail,
     lease_released: result.lease_released,
     reason: result.reason,
+    unsatisfiable: Boolean(result.unsatisfiable),
     selected: result.selected ? compactRanked(result.selected) : null,
     queued_wait_ms: result.queued_wait_ms ?? null,
   }

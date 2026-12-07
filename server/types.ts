@@ -439,6 +439,13 @@ export interface RunResult {
   readonly lease_released: boolean
   readonly selected: RankedBox | null
   readonly reason: string
+  /**
+   * True when retrying or waiting in the queue can never satisfy the request:
+   * its pinned box is the wrong size, lacks the requested cores/RAM, is the
+   * master, does not exist, or has the wrong OS/arch. Such a pick must fail
+   * immediately instead of queueing.
+   */
+  readonly unsatisfiable?: boolean
   /** Time spent in the fair waiting queue before this run got its box. */
   readonly queued_wait_ms?: number
 }
@@ -456,6 +463,13 @@ export interface PickResult {
   readonly reason: string
   readonly ranked: readonly RankedBox[]
   readonly excluded: readonly ExcludedBox[]
+  /**
+   * True when retrying or waiting in the queue can never satisfy the request:
+   * its pinned box is the wrong size, lacks the requested cores/RAM, is the
+   * master, does not exist, or has the wrong OS/arch. Such a pick must fail
+   * immediately instead of queueing.
+   */
+  readonly unsatisfiable?: boolean
   /** Time spent in the fair waiting queue before this pick got its box. */
   readonly queued_wait_ms?: number
 }

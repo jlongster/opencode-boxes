@@ -33,7 +33,7 @@ import {
 } from "./cgroup.ts"
 import { buildTierBScript, cpuPercent, parseTierA, parseTierB, TIER_A_SCRIPT } from "./probes.ts"
 import type { TickBaseline, TierAResult } from "./probes.ts"
-import { countFreeWorkersBySize, rankBoxes } from "./rank.ts"
+import { countFreeWorkersBySize, pinnedUnsatisfiableReason, rankBoxes } from "./rank.ts"
 import { buildLegacyWorkerBusyScript, createDefaultTransport } from "./transport.ts"
 import type { BoxTransportRunner, ShellStatusInfo } from "./transport.ts"
 import {
@@ -221,12 +221,22 @@ function errorMessage(error: unknown): string {
   return text.length > 0 ? text : "probe failed"
 }
 
-/** Human-readable explanation when no worker survived the ranker's hard gates. */
-function buildNoBoxReason(excluded: readonly ExcludedBox[]): string {
+/**
+ * Human-readable explanation when no worker survived the ranker's hard gates.
+ * A pinned request names its box first so the reason it was not ready is not
+ * buried behind every other excluded box.
+ */
+function buildNoBoxReason(excluded: readonly ExcludedBox[], pinned?: string): string {
   if (excluded.length === 0) return "no worker boxes are registered"
+  const ordered = pinned
+    ? [
+        ...excluded.filter((entry) => entry.box_key === pinned),
+        ...excluded.filter((entry) => entry.box_key !== pinned),
+      ]
+    : excluded
   return (
     "no eligible worker box: " +
-    excluded.map((entry) => entry.box_key + " (" + entry.reason + ")").join(", ")
+    ordered.map((entry) => entry.box_key + " (" + entry.reason + ")").join(", ")
   )
 }
 
@@ -1316,12 +1326,28 @@ export function createBroker(
       })
 
       if (ranked.length === 0) {
+        // A pinned request whose hardware can never satisfy it (wrong size,
+        // too few cores/RAM, wrong OS/arch, master, unknown box) must fail
+        // fast: waiting in the queue cannot change the box's hardware.
+        const permanent = pinnedUnsatisfiableReason(candidates, request)
+        if (permanent !== null) {
+          return {
+            ok: false,
+            box: null,
+            selected: null,
+            task: null,
+            unsatisfiable: true,
+            reason: permanent,
+            ranked: [],
+            excluded,
+          }
+        }
         return {
           ok: false,
           box: null,
           selected: null,
           task: null,
-          reason: buildNoBoxReason(excluded),
+          reason: buildNoBoxReason(excluded, request.box),
           ranked: [],
           excluded,
         }
@@ -1535,7 +1561,9 @@ export function createBroker(
    */
   function pickOrWait(request: PickRequest, options: { signal?: AbortSignal } = {}): Promise<PickResult> {
     const immediate = pick(request)
-    if (immediate.ok || request.dry_run) return Promise.resolve(immediate)
+    // An unsatisfiable pinned request can never be granted by waiting: never
+    // enqueue it (it would hold a queue slot until its deadline for nothing).
+    if (immediate.ok || immediate.unsatisfiable || request.dry_run) return Promise.resolve(immediate)
 
     const waitMs = Math.min(
       MAX_QUEUE_WAIT_MS,
@@ -1812,7 +1840,10 @@ export function createBroker(
 
   function failedRun(
     reason: string,
-    fields: Pick<RunResult, "box" | "task_id" | "shell_id" | "workdir" | "status" | "exited" | "lease_released" | "selected">,
+    fields: Pick<
+      RunResult,
+      "box" | "task_id" | "shell_id" | "workdir" | "status" | "exited" | "lease_released" | "selected" | "unsatisfiable"
+    >,
   ): RunResult {
     return {
       ok: false,
@@ -1960,6 +1991,7 @@ export function createBroker(
         exited: false,
         lease_released: false,
         selected: null,
+        ...(picked.unsatisfiable === true ? { unsatisfiable: true } : {}),
       })
     }
 
@@ -1993,6 +2025,7 @@ export function createBroker(
         exited: false,
         lease_released: false,
         selected: null,
+        ...(picked.unsatisfiable === true ? { unsatisfiable: true } : {}),
       })
     }
 

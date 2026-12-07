@@ -2359,3 +2359,137 @@ describe("box sizes", () => {
     expect(skipped.reason).toBe("broker stopped")
   })
 })
+
+describe("pinned hardware fail-fast", () => {
+  interface SizeSpec {
+    cores: number
+    ramGiB: number
+  }
+
+  function sizedTierA(spec: SizeSpec, key: string): string {
+    const bytes = Math.round(spec.ramGiB * 1024 * 1024 * 1024)
+    return [
+      "os=Linux",
+      "arch=x86_64",
+      "cores=" + spec.cores,
+      "load1=0.4",
+      "load5=0.3",
+      "load15=0.2",
+      "cpu_active=200",
+      "cpu_total=2000",
+      "mem_total=" + bytes,
+      "mem_avail=" + Math.round(bytes * 0.7),
+      "mem_used=" + Math.round(bytes * 0.3),
+      "psi_some=0.1",
+      "psi_full=0.0",
+      "boot_id=boot-" + key,
+      "machine_uid=uid-" + key,
+      "disk_total=400000000000",
+      "disk_free=250000000000",
+      "ext_claims=0",
+    ].join("\n")
+  }
+
+  async function mismatchBroker(sizes: Record<string, SizeSpec>) {
+    const db = openDb()
+    const transport: BoxTransportRunner = {
+      async getServerInfo() {
+        return { hostname: "fleet-host" }
+      },
+      async listPairedMachines() {
+        return []
+      },
+      async runOnBox(box, script) {
+        if (script.includes("emit_repo")) return ""
+        return sizedTierA(sizes[box.key] ?? { cores: 8, ramGiB: 16 }, box.key)
+      },
+    }
+    const broker = createBroker({ db, transport, poll: false })
+    for (const key of Object.keys(sizes)) {
+      broker.register({ key, name: key, transport: "ssh", address: key + ".example.ts.net" })
+    }
+    await broker.refresh({ repos: false })
+    return { broker, db }
+  }
+
+  const fleet = () =>
+    mismatchBroker({
+      "worker-1": { cores: 4, ramGiB: 8 },
+      "worker-large": { cores: 8, ramGiB: 16 },
+    })
+
+  test("a large request pinned to a small box fails fast with its real hardware", async () => {
+    const { broker } = await fleet()
+
+    const result = broker.pick({ box: "worker-1", est_cores: 8, est_ram_mb: 12000 })
+
+    expect(result.ok).toBe(false)
+    expect(result.unsatisfiable).toBe(true)
+    expect(result.reason).toContain("worker-1 is small")
+    expect(result.reason).toContain("4 cores")
+    expect(result.reason).toContain("large")
+    expect(result.reason).toContain("est_cores 8")
+    expect(result.reason).toContain("est_ram_mb 12000")
+    // The pinned reason is the whole answer, not buried behind every box.
+    expect(result.reason).not.toContain("not pinned box")
+    expect(broker.listWaitQueue()).toHaveLength(0)
+    broker.stop()
+  })
+
+  test("a queued pinned mismatch resolves immediately without enqueueing", async () => {
+    const { broker } = await fleet()
+
+    const waiting = broker.pickOrWait({
+      box: "worker-1",
+      est_cores: 8,
+      est_ram_mb: 12000,
+      queue: true,
+      queue_wait_ms: 600_000,
+    })
+
+    // Not a waiter: the hardware can never change, so it must not hold a slot.
+    expect(broker.listWaitQueue()).toHaveLength(0)
+    const result = await waiting
+    expect(result.ok).toBe(false)
+    expect(result.unsatisfiable).toBe(true)
+    expect(result.reason).toContain("worker-1 is small")
+    expect(result.reason).not.toContain("not pinned box")
+    expect(broker.listWaitQueue()).toHaveLength(0)
+    broker.stop()
+  })
+
+  test("a large box still fails fast when est_cores exceeds its actual cores", async () => {
+    const { broker } = await fleet()
+
+    const result = broker.pick({ box: "worker-large", est_cores: 16 })
+
+    expect(result.ok).toBe(false)
+    expect(result.unsatisfiable).toBe(true)
+    expect(result.reason).toContain("worker-large is large")
+    expect(result.reason).toContain("8 cores")
+    expect(result.reason).toContain("16 GB")
+    expect(result.reason).toContain("est_cores 16")
+    broker.stop()
+  })
+
+  test("a busy pinned box is transient and still queues", async () => {
+    const { broker } = await fleet()
+
+    const held = broker.pick({ title: "hold worker-1", box: "worker-1" })
+    expect(held.ok).toBe(true)
+
+    const waiting = broker.pickOrWait({
+      title: "wait for worker-1",
+      box: "worker-1",
+      queue: true,
+      queue_wait_ms: 600_000,
+    })
+    expect(broker.listWaitQueue().map((entry) => entry.title)).toEqual(["wait for worker-1"])
+
+    broker.stop()
+    const result = await waiting
+    expect(result.ok).toBe(false)
+    expect(result.unsatisfiable).not.toBe(true)
+    expect(result.reason).toBe("broker stopped")
+  })
+})

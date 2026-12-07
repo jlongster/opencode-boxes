@@ -25,6 +25,8 @@ import {
   HEAVY_LOAD_RATIO,
   isLongTaskRequest,
   isMasterBox,
+  LARGE_REQ_CORES_THRESHOLD,
+  LARGE_REQ_RAM_MB_THRESHOLD,
   MIN_DISK_FREE_BYTES,
   MIN_RAM_RESERVE_BYTES,
   normalizeRepoSlug,
@@ -33,9 +35,11 @@ import {
 } from "./types.ts"
 import type {
   BoxCandidate,
+  BoxRow,
   BoxSize,
   CheckoutRow,
   ExcludedBox,
+  LoadSample,
   PickRequest,
   RankedBox,
   RankResult,
@@ -185,6 +189,101 @@ function checkoutConflicted(
   return false
 }
 
+/** Human-readable hardware for a box: `"4 cores, 7.8 GB"`, using probed total RAM when available. */
+export function formatBoxHardware(
+  box: Pick<BoxRow, "cores" | "ram_bytes">,
+  latest: Pick<LoadSample, "mem_total"> | null,
+): string {
+  const parts: string[] = []
+  const cores = typeof box.cores === "number" && Number.isFinite(box.cores) && box.cores > 0 ? box.cores : null
+  if (cores !== null) parts.push(cores + (cores === 1 ? " core" : " cores"))
+  const ramBytes = latest?.mem_total ?? box.ram_bytes
+  if (typeof ramBytes === "number" && Number.isFinite(ramBytes) && ramBytes > 0) {
+    const gb = ramBytes / (1024 * 1024 * 1024)
+    const rounded = Math.round(gb * 10) / 10
+    // 8 GiB is "8 GB", 15.6 GiB is "15.6 GB".
+    parts.push((Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)) + " GB")
+  }
+  return parts.length > 0 ? parts.join(", ") : "unknown hardware"
+}
+
+/** Why a request needs a `large` box, e.g. `size: "large", est_cores 8, est_ram_mb 12000`. */
+export function describeLargeNeed(request: PickRequest): string {
+  const parts: string[] = []
+  if (request.size === "large") parts.push('size: "large"')
+  if (
+    typeof request.est_cores === "number" &&
+    Number.isFinite(request.est_cores) &&
+    request.est_cores > LARGE_REQ_CORES_THRESHOLD
+  ) {
+    parts.push("est_cores " + request.est_cores)
+  }
+  if (
+    typeof request.est_ram_mb === "number" &&
+    Number.isFinite(request.est_ram_mb) &&
+    request.est_ram_mb > LARGE_REQ_RAM_MB_THRESHOLD
+  ) {
+    parts.push("est_ram_mb " + request.est_ram_mb)
+  }
+  return parts.length > 0 ? parts.join(", ") : "larger hardware"
+}
+
+/**
+ * A permanent, non-retryable reason the pinned box can never satisfy this
+ * request, or null when it can (or when nothing is pinned). Transient
+ * conditions (busy, needs_clean, stale telemetry, reserved capacity) are
+ * deliberately NOT reported here: those may clear while a request waits.
+ */
+export function pinnedUnsatisfiableReason(
+  candidates: readonly BoxCandidate[],
+  request: PickRequest,
+): string | null {
+  if (!request.box) return null
+  const candidate = candidates.find((c) => c.box.key === request.box)
+  if (!candidate) {
+    if (request.box === "local") return "local is the master box and is never selectable"
+    return request.box + " is not a registered box"
+  }
+  const box = candidate.box
+  if (isMasterBox(box)) return box.key + " is the master box and is never selectable"
+
+  const ramBytes = candidate.latest?.mem_total ?? box.ram_bytes
+  const ramMb =
+    typeof ramBytes === "number" && Number.isFinite(ramBytes) && ramBytes > 0
+      ? ramBytes / (1024 * 1024)
+      : null
+  const cores = box.cores
+  const boxSize = classifyBoxSize(cores, ramBytes)
+  const reqSize = resolveRequestSize(request)
+  const hw = formatBoxHardware(box, candidate.latest)
+
+  if (reqSize === "large" && boxSize !== "large") {
+    return (
+      box.key + " is small (" + hw + "); this request needs large (" + describeLargeNeed(request) + ")"
+    )
+  }
+  // The size class is a floor, not a promise: a large box can still be too
+  // small for this specific estimate (16 cores on an 8-core box).
+  if (
+    typeof cores === "number" &&
+    cores > 0 &&
+    typeof request.est_cores === "number" &&
+    request.est_cores > cores
+  ) {
+    return box.key + " is " + boxSize + " (" + hw + "); this request needs est_cores " + request.est_cores
+  }
+  if (ramMb !== null && ramMb > 0 && typeof request.est_ram_mb === "number" && request.est_ram_mb > ramMb) {
+    return box.key + " is " + boxSize + " (" + hw + "); this request needs est_ram_mb " + request.est_ram_mb
+  }
+  if (request.os && box.os && normalizeOs(box.os) !== normalizeOs(request.os)) {
+    return box.key + " runs " + box.os + "; this request needs os " + request.os
+  }
+  if (request.arch && box.arch && normalizeArch(box.arch) !== normalizeArch(request.arch)) {
+    return box.key + " is " + box.arch + "; this request needs arch " + request.arch
+  }
+  return null
+}
+
 /** Plain-English reason this box cannot be considered at all, or null when it can. */
 function exclusionReason(
   candidate: BoxCandidate,
@@ -212,6 +311,27 @@ function exclusionReason(
   if (reqSize === "large" && boxSize !== "large") return "box is small (request requires large)"
   if (reqSize === "small" && boxSize === "large" && request.large_waiter_pending === true) {
     return "large box held for waiting large request"
+  }
+  // A pinned request that outgrows its box's actual hardware can never be
+  // satisfied by waiting: exclude it with the real cores/RAM, even when both
+  // the box and the request are classified `large`.
+  if (pinned) {
+    const ramBytes = candidate.latest?.mem_total ?? box.ram_bytes
+    const ramMb =
+      typeof ramBytes === "number" && Number.isFinite(ramBytes) && ramBytes > 0
+        ? ramBytes / (1024 * 1024)
+        : null
+    if (
+      typeof box.cores === "number" &&
+      box.cores > 0 &&
+      typeof request.est_cores === "number" &&
+      request.est_cores > box.cores
+    ) {
+      return "box is " + boxSize + " (" + formatBoxHardware(box, candidate.latest) + "); requires est_cores " + request.est_cores
+    }
+    if (ramMb !== null && ramMb > 0 && typeof request.est_ram_mb === "number" && request.est_ram_mb > ramMb) {
+      return "box is " + boxSize + " (" + formatBoxHardware(box, candidate.latest) + "); requires est_ram_mb " + request.est_ram_mb
+    }
   }
   // Exclusive tasks never share a box, however many cores it has: a second one
   // here would clobber the first one's checkout and its CPU/memory budget.

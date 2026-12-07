@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test"
-import { compareSortKeys, countFreeWorkersBySize, isMasterBox, rankBoxes, scoreRepoOnBox } from "./rank.ts"
+import {
+  compareSortKeys,
+  countFreeWorkersBySize,
+  describeLargeNeed,
+  formatBoxHardware,
+  isMasterBox,
+  pinnedUnsatisfiableReason,
+  rankBoxes,
+  scoreRepoOnBox,
+} from "./rank.ts"
 import { classifyBoxSize, resolveRequestSize } from "./types.ts"
 import type {
   BoxCandidate,
@@ -970,6 +979,41 @@ describe("box size placement", () => {
     const onlySmall = rankBoxes([sizedBox(66, "small-only", 4, 8)], { size: "large", now_ms: NOW })
     expect(onlySmall.ranked).toHaveLength(0)
     expect(onlySmall.excluded).toEqual([{ box_key: "small-only", reason: "box is small (request requires large)" }])
+  })
+})
+
+describe("pinned hardware fail-fast", () => {
+  test("formats real box hardware, using probed total RAM", () => {
+    expect(formatBoxHardware(box({ cores: 4, ram_bytes: 8 * GIB }), null)).toBe("4 cores, 8 GB")
+    expect(
+      formatBoxHardware(box({ cores: 8, ram_bytes: 16 * GIB }), sample({ mem_total: 15.6 * GIB })),
+    ).toBe("8 cores, 15.6 GB")
+  })
+
+  test("summarizes why a request needs a large box", () => {
+    expect(describeLargeNeed({ size: "large" })).toBe('size: "large"')
+    expect(describeLargeNeed({ est_cores: 8, est_ram_mb: 12000 })).toBe("est_cores 8, est_ram_mb 12000")
+  })
+
+  test("reports permanent mismatches but not transient ones", () => {
+    const small = sizedBox(101, "worker-1", 4, 8)
+    const large = sizedBox(102, "worker-large", 8, 16)
+
+    expect(pinnedUnsatisfiableReason([small], { box: "worker-1", size: "large" })).toContain("worker-1 is small")
+    expect(pinnedUnsatisfiableReason([large], { box: "worker-large", est_cores: 16 })).toContain(
+      "needs est_cores 16",
+    )
+    expect(pinnedUnsatisfiableReason([small], { box: "worker-1" })).toBeNull()
+    expect(pinnedUnsatisfiableReason([small], { box: "gone" })).toBe("gone is not a registered box")
+    expect(pinnedUnsatisfiableReason([small], { box: "local" })).toBe(
+      "local is the master box and is never selectable",
+    )
+
+    // The ranker itself refuses the same pinned request with the hardware named.
+    const pinned = rankBoxes([large], { box: "worker-large", est_cores: 16, now_ms: NOW })
+    expect(pinned.ranked).toHaveLength(0)
+    expect(pinned.excluded[0].reason).toContain("8 cores")
+    expect(pinned.excluded[0].reason).toContain("requires est_cores 16")
   })
 })
 
