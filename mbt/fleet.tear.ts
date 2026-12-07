@@ -342,6 +342,8 @@ interface FleetApp {
   pollerHealthViolations: string[];
   /** A Tier A probe stuck past POLL_STALL_AFTER_MS that a later refresh joined instead of evicting. */
   stuckProbeViolations: string[];
+  /** A pinned hardware-mismatched request that queued, reported ok, or hid its reason. */
+  pinnedMismatchViolations: string[];
   /** How many isolated poller-health probes this trial has run. */
   pollerHealthChecks: number;
   /** Every queued pick the model is still following, keyed by model seq. */
@@ -1543,6 +1545,8 @@ export type FleetAction =
       size?: BoxSize;
       estCores?: number;
       estRamMb?: number;
+      /** Pin to one box; a hardware mismatch must fail fast, never queue. */
+      pinBox?: string;
     }
   /** Try to grant queued waiters against current capacity (the fair drain). */
   | { op: "DrainQueue" }
@@ -1621,6 +1625,7 @@ export interface FleetSnap {
   ownerViewViolations: string[];
   pollerHealthViolations: string[];
   stuckProbeViolations: string[];
+  pinnedMismatchViolations: string[];
   claimKeyViolations: string[];
   committedBoxViolations: string[];
   crashLostTasks: string[];
@@ -1716,6 +1721,39 @@ function requestEligibleForBox(
  * never land on a small box, and a small request may only fall back to a large
  * box when no large request is waiting and no admissible small box is free.
  */
+/**
+ * pinned-mismatch-fails-fast: a queued pinned request whose size or
+ * est_cores/est_ram_mb exceeds the pinned box's hardware must settle at once
+ * with `unsatisfiable: true` and a reason naming the box's real cores, never
+ * sit in the wait queue, and never hide behind a generic "not pinned box".
+ */
+function recordPinnedMismatch(
+  app: FleetApp,
+  request: PickRequest,
+  result: PickResult,
+  queued: boolean,
+): void {
+  const pin = request.box ?? "?"
+  const problems: string[] = []
+  if (queued) problems.push("was queued instead of failing fast")
+  if (result.ok) problems.push("reported ok:true")
+  if (result.unsatisfiable !== true) problems.push("unsatisfiable was " + String(result.unsatisfiable))
+  if (!result.reason.includes(pin)) problems.push("reason does not name " + pin + ": " + result.reason)
+  if (result.reason.includes("not pinned box")) {
+    problems.push('reason hidden behind "not pinned box": ' + result.reason)
+  }
+  const box = app.broker.db.getBox(pin)
+  if (box && box.cores != null && !result.reason.includes(String(box.cores) + " core")) {
+    problems.push("reason does not name " + pin + "'s " + box.cores + " cores: " + result.reason)
+  }
+  if (!/\b(small|large)\b/.test(result.reason)) {
+    problems.push("reason does not name the box size: " + result.reason)
+  }
+  if (problems.length > 0) {
+    app.pinnedMismatchViolations.push(pin + ": " + problems.join("; "))
+  }
+}
+
 function checkRequestPlacement(
   app: FleetApp,
   req: PickRequest,
@@ -2143,6 +2181,7 @@ function buildSnapshot(app: FleetApp): FleetSnap {
     ownerViewViolations,
     pollerHealthViolations: [...app.pollerHealthViolations],
     stuckProbeViolations: [...app.stuckProbeViolations],
+    pinnedMismatchViolations: [...app.pinnedMismatchViolations],
     claimKeyViolations: [...app.claimKeyViolations],
     committedBoxViolations: [...app.committedBoxViolations],
     crashLostTasks,
@@ -2702,6 +2741,7 @@ export const fleetHost = host<FleetApp, FleetAction, { ok: boolean; note?: strin
       ownerViewViolations: [],
       pollerHealthViolations: [],
       stuckProbeViolations: [],
+      pinnedMismatchViolations: [],
       pollerHealthChecks: 0,
       queuedWaiters: new Map(),
       queueGrantLog: [],
@@ -3246,6 +3286,46 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
         const request: PickRequest = stealsLarge
           ? { ...baseRequest, large_waiter_pending: false }
           : baseRequest;
+        // A pinned request that can never fit its box must settle immediately
+        // with `unsatisfiable: true`, never join the wait queue.
+        if (action.pinBox) {
+          const pin = action.pinBox;
+          const pinRow = app.broker.db.getBox(pin);
+          if (!pinRow || pinRow.cores == null) return { ok: true, note: "pinned box not probed yet" };
+          const pinnedRequest: PickRequest = { ...request, box: pin };
+          const pinned = app.broker.pickOrWait(pinnedRequest);
+          trackBg(app, pinned);
+          const queuedImmediately = app.broker
+            .listWaitQueue()
+            .some((entry) => entry.title === pinnedRequest.title);
+          void pinned
+            .then((res) => {
+              // The planted bug lies like the old broker: no unsatisfiable flag
+              // and the real hardware reason buried behind "not pinned box".
+              const effective: PickResult =
+                app.bug === "pinned-mismatch-queues"
+                  ? {
+                      ok: false,
+                      box: null,
+                      selected: null,
+                      task: null,
+                      unsatisfiable: false,
+                      reason: `no eligible worker box: ${pin} (not pinned box)`,
+                      ranked: [],
+                      excluded: [{ box_key: pin, reason: "not pinned box" }],
+                    }
+                  : res;
+              recordPinnedMismatch(
+                app,
+                pinnedRequest,
+                effective,
+                queuedImmediately || app.bug === "pinned-mismatch-queues",
+              );
+            })
+            .catch(() => undefined);
+          await drainMicrotasks();
+          return { ok: true, note: "pinned-" + seq };
+        }
         const key = String(seq);
         const waiter: QueuedWaiter = {
           seq,
@@ -4473,6 +4553,21 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     out.push(choice<FleetAction>({
       op: "QueuePick", session: ses, isLong: true, waitMs: 600_000, estRamMb: 8192,
     }, sizeBug ? 14 : 1));
+    // Pinned hardware mismatch: a queued request that outgrows its pinned
+    // box's size or cores/RAM must fail fast, never wait.
+    const pinnedMismatchBug = app.bug === "pinned-mismatch-queues";
+    if (db.getBox("worker-1")?.cores != null) {
+      out.push(choice<FleetAction>({
+        op: "QueuePick", session: ses, isLong: false, waitMs: 600_000,
+        pinBox: "worker-1", size: "large", estCores: 8, estRamMb: 12000,
+      }, pinnedMismatchBug ? 40 : 3));
+    }
+    if (db.getBox("worker-3")?.cores != null) {
+      out.push(choice<FleetAction>({
+        op: "QueuePick", session: ses, isLong: false, waitMs: 600_000,
+        pinBox: "worker-3", estCores: 16, estRamMb: 2048,
+      }, pinnedMismatchBug ? 30 : 2));
+    }
     out.push(choice<FleetAction>(
       { op: "DrainQueue" },
       unresolvedQueue.length > 0 ? (unfairQueue ? 10 : 4) : 1,
@@ -4968,6 +5063,7 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     assert(s.perSizeQueueViolations.length === 0, `per-size-queue-fairness:${s.perSizeQueueViolations[0] ?? ""}`);
     assert(s.pollerHealthViolations.length === 0, `poller-health-honest:${s.pollerHealthViolations[0] ?? ""}`);
     assert(s.stuckProbeViolations.length === 0, `stuck-probe-evicted:${s.stuckProbeViolations[0] ?? ""}`);
+    assert(s.pinnedMismatchViolations.length === 0, `pinned-mismatch-fails-fast:${s.pinnedMismatchViolations[0] ?? ""}`);
     assert(s.claimKeyViolations.length === 0, `claim-key-live-and-matching:${s.claimKeyViolations[0] ?? ""}`);
     assert(
       s.committedBoxViolations.length === 0,
