@@ -1,7 +1,17 @@
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const { PROBE_SCRIPT } = require("./probe");
-const { parseProbe, cpuPercent, perCore } = require("./parse");
+const {
+    parseProbe,
+    cpuPercent,
+    perCore,
+    boxSizeOf,
+    normalizeClaims,
+    summarizeFleet,
+    claimInlineSummary,
+    formatDuration,
+    shortSessionId,
+} = require("./parse");
 const { WIDTH: GRAPH_WIDTH, HEIGHT: GRAPH_HEIGHT, createSparklineCache } = require("./sparkline");
 
 const POLL_INTERVAL_SEC = 15;
@@ -76,12 +86,6 @@ function shortError(msg, isMachine) {
     return msg || "Probe failed";
 }
 
-function shortText(value, max) {
-    if (typeof value !== "string" || value.length === 0) return "";
-    if (value.length <= max) return value;
-    return value.slice(0, max) + "\u2026";
-}
-
 function gibText(bytes) {
     if (typeof bytes !== "number" || !isFinite(bytes) || bytes < 0) return null;
     return (bytes / GIB).toFixed(1);
@@ -108,13 +112,6 @@ function subtitleFor(m) {
         parts.push("control plane");
         parts.push("never assigned");
     } else {
-        const tasks = Array.isArray(m.activeTasks) ? m.activeTasks.length : 0;
-        const slots = typeof m.maxSlots === "number" && m.maxSlots > 0 ? m.maxSlots : null;
-        if (slots !== null) {
-            parts.push(tasks + "/" + slots + " tasks");
-        } else if (tasks > 0) {
-            parts.push(tasks + (tasks === 1 ? " task" : " tasks"));
-        }
         const repos = Array.isArray(m.checkouts) ? m.checkouts.length : 0;
         if (repos > 0) parts.push(repos + (repos === 1 ? " repo" : " repos"));
     }
@@ -202,6 +199,8 @@ module.exports = plugin.defineWindow((ctx) => {
     let machines = [];
     /** @type {Record<string, any>} */
     let machineByKey = {};
+    /** @type {Record<string, any>} */
+    let serverMeta = {};
     /** @type {Record<string, any[]>} */
     let history = {};
     /** @type {Record<string, { at: number, active: number, total: number }>} */
@@ -263,6 +262,7 @@ module.exports = plugin.defineWindow((ctx) => {
             lastPollAt,
             selectedServerKey,
             serverHostnames,
+            serverMeta,
         }),
         (saved) => {
             if (!saved || typeof saved !== "object") return;
@@ -279,6 +279,9 @@ module.exports = plugin.defineWindow((ctx) => {
             if (typeof saved.selectedServerKey === "string") selectedServerKey = saved.selectedServerKey;
             if (saved.serverHostnames && typeof saved.serverHostnames === "object") {
                 serverHostnames = saved.serverHostnames;
+            }
+            if (saved.serverMeta && typeof saved.serverMeta === "object") {
+                serverMeta = saved.serverMeta;
             }
             changed.Fire();
         },
@@ -360,6 +363,14 @@ module.exports = plugin.defineWindow((ctx) => {
             serverHostnames[srv.key] = snap.server_hostname;
         }
         const displayName = serverDisplayName(srv);
+        serverMeta[srv.key] = {
+            freeBySize: snap.free_workers_by_size,
+            waitQueueLen: Array.isArray(snap.wait_queue) ? snap.wait_queue.length : 0,
+            waitQueue: Array.isArray(snap.wait_queue) ? snap.wait_queue : [],
+            pollStalled: Boolean(snap.poll_stalled),
+            pollStallReason: snap.poll_stall_reason || null,
+            generatedAtMs: snap.generated_at_ms,
+        };
         const rows = [];
         const boxes = snap.boxes;
         for (let i = 0; i < boxes.length; i++) {
@@ -388,6 +399,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 version: b.worker_version || (prev ? prev.version : undefined),
                 latest,
                 history: mapHistory(b.history),
+                size: boxSizeOf(b),
+                needsClean: Boolean(b.needs_clean),
+                claims: normalizeClaims(b, snap.generated_at_ms || Date.now()),
                 activeTasks: Array.isArray(b.active_tasks) ? b.active_tasks : [],
                 checkouts: Array.isArray(b.checkouts) ? b.checkouts : [],
                 error: typeof b.last_error === "string" && b.last_error.length > 0 ? b.last_error : undefined,
@@ -970,6 +984,30 @@ module.exports = plugin.defineWindow((ctx) => {
                     if (m.rpcBacked && Array.isArray(m.activeTasks)) activeTaskCount += m.activeTasks.length;
                 }
 
+                const meta = activeKey && serverMeta[activeKey] ? serverMeta[activeKey] : null;
+                const fleet = summarizeFleet(
+                    visible,
+                    meta
+                        ? {
+                              freeBySize: meta.freeBySize,
+                              waitQueueLen: meta.waitQueueLen,
+                              pollStalled: meta.pollStalled,
+                              pollStallReason: meta.pollStallReason,
+                          }
+                        : {},
+                );
+                let summaryText =
+                    fleet.freeSmall +
+                    " small free \u00b7 " +
+                    fleet.freeLarge +
+                    " large free \u00b7 " +
+                    fleet.claimedCount +
+                    " claimed \u00b7 " +
+                    fleet.waitQueueLen +
+                    " queued";
+                if (fleet.pollStalled) summaryText += " \u00b7 poller stalled";
+                const showSummary = visible.length > 0 || (!!activeKey && rpcBacked[activeKey] === true);
+
                 const picker = ui.row(
                     { w: "full", px: 32, pt: 4, pb: 12, gap: 10, align: "center" },
                     [
@@ -991,56 +1029,97 @@ module.exports = plugin.defineWindow((ctx) => {
                     ],
                 );
 
-                /** The quiet expanded block: active tasks, checked-out repos, and worker actions. */
+                /** The quiet expanded block: claims, checked-out repos, and worker actions. */
                 function detailBlock(m) {
                     const children = [];
-                    const tasks = Array.isArray(m.activeTasks) ? m.activeTasks : [];
+                    const claims = Array.isArray(m.claims) ? m.claims : [];
                     children.push(
                         ui.row({ w: "full", gap: 8, align: "center" }, [
-                            ui.text("Active tasks", QUIET_TEXT),
-                            ui.text(String(tasks.length), { size: 11, weight: "regular", lineHeight: 16, color: "text-faint", tabular: true }),
+                            ui.text("Claims", QUIET_TEXT),
+                            ui.text(String(claims.length), { size: 11, weight: "regular", lineHeight: 16, color: "text-faint", tabular: true }),
                         ]),
                     );
-                    if (tasks.length === 0) {
-                        children.push(ui.text("No active tasks", MUTED_TEXT));
+                    if (claims.length === 0) {
+                        children.push(ui.text("Free \u2014 no active claims", MUTED_TEXT));
                     } else {
-                        const shown = Math.min(tasks.length, MAX_DETAIL_TASKS);
-                        for (let t = 0; t < shown; t++) {
-                            const task = tasks[t];
-                            if (!task) continue;
-                            const taskId = typeof task.id === "string" ? task.id : "";
-                            children.push(
-                                ui.row({ key: "task:" + taskId, w: "full", gap: 10, align: "center" }, [
-                                    ui.text(typeof task.title === "string" && task.title ? task.title : taskId, {
-                                        size: 13,
-                                        weight: "regular",
-                                        lineHeight: 18,
-                                        grow: 1,
-                                        minW: 0,
-                                        truncate: true,
-                                        color: "text-base",
-                                    }),
-                                    ui.text(typeof task.mode === "string" ? task.mode : "exclusive", QUIET_TEXT),
-                                    ui.text(shortText(task.owner_session, 10) || "\u2014", {
+                        const shown = Math.min(claims.length, MAX_DETAIL_TASKS);
+                        for (let c = 0; c < shown; c++) {
+                            const claim = claims[c];
+                            if (!claim) continue;
+                            const meta = [claim.mode];
+                            if (claim.kind) meta.push(claim.kind);
+                            meta.push("claimed " + formatDuration(claim.claimedSec));
+                            meta.push("idle " + formatDuration(claim.idleSec));
+                            if (claim.hung && claim.hungReason) meta.push(claim.hungReason);
+
+                            const titleLine = [
+                                ui.text(claim.title, {
+                                    size: 13,
+                                    weight: "regular",
+                                    lineHeight: 18,
+                                    grow: 1,
+                                    minW: 0,
+                                    truncate: true,
+                                    color: "text-base",
+                                }),
+                            ];
+                            if (claim.hung) titleLine.push(ui.badge({ text: "Hung" }));
+
+                            const ownerLine = [
+                                ui.text(claim.ownerLabel, {
+                                    size: 11,
+                                    weight: "regular",
+                                    lineHeight: 16,
+                                    mono: !claim.ownerTitle,
+                                    truncate: true,
+                                    shrink: true,
+                                    color: "text-muted",
+                                }),
+                            ];
+                            if (claim.ownerTitle && claim.ownerSession) {
+                                ownerLine.push(
+                                    ui.text(shortSessionId(claim.ownerSession), {
                                         size: 11,
                                         weight: "regular",
                                         lineHeight: 16,
                                         mono: true,
                                         color: "text-faint",
                                     }),
+                                );
+                            }
+
+                            children.push(
+                                ui.row({ key: "claim:" + claim.taskId, w: "full", gap: 10, align: "center" }, [
+                                    ui.col({ grow: 1, minW: 0, gap: 1, justify: "center" }, [
+                                        ui.row({ w: "full", gap: 8, align: "center" }, titleLine),
+                                        ui.row(
+                                            { w: "full", gap: 6, align: "center" },
+                                            ownerLine.concat([
+                                                ui.text(meta.join(" \u00b7 "), {
+                                                    size: 11,
+                                                    weight: "regular",
+                                                    lineHeight: 16,
+                                                    grow: 1,
+                                                    minW: 0,
+                                                    truncate: true,
+                                                    color: "text-faint",
+                                                }),
+                                            ]),
+                                        ),
+                                    ]),
                                     ui.button({
                                         text: "Release",
                                         variant: "ghost",
                                         size: "small",
                                         onPress: view.Handler(() => {
-                                            if (taskId) releaseTask(m, taskId);
+                                            if (claim.taskId) releaseTask(m, claim.taskId);
                                         }),
                                     }),
                                 ]),
                             );
                         }
-                        if (tasks.length > shown) {
-                            children.push(ui.text("+" + (tasks.length - shown) + " more", QUIET_TEXT));
+                        if (claims.length > shown) {
+                            children.push(ui.text("+" + (claims.length - shown) + " more", QUIET_TEXT));
                         }
                     }
 
@@ -1163,19 +1242,50 @@ module.exports = plugin.defineWindow((ctx) => {
                         const subtitle = subtitleFor(m);
                         const expanded = m.rpcBacked && expandedKey === m.key;
 
+                        const claims = Array.isArray(m.claims) ? m.claims : [];
                         const nameChildren = [
                             ui.text(m.name, {
                                 size: 14,
                                 weight: "regular",
                                 lineHeight: 20,
+                                grow: 1,
+                                minW: 0,
                                 truncate: true,
                                 color: up ? "text-base" : "text-faint",
                             }),
                         ];
-                        if (m.kind === "server") {
+                        if (m.isMaster) {
                             nameChildren.push(ui.badge({ text: "Server" }));
+                        } else if (m.rpcBacked) {
+                            nameChildren.push(ui.badge({ text: m.size === "large" ? "large" : "small" }));
+                            nameChildren.push(
+                                ui.badge({
+                                    text: claims.length > 0 ? "Claimed" : m.needsClean ? "Cleaning" : "Free",
+                                }),
+                            );
+                            let claimHung = false;
+                            for (let c = 0; c < claims.length; c++) {
+                                if (claims[c] && claims[c].hung) {
+                                    claimHung = true;
+                                    break;
+                                }
+                            }
+                            if (claimHung) nameChildren.push(ui.badge({ text: "Hung" }));
                         }
                         const leftChildren = [ui.row({ w: "full", gap: 8, align: "center" }, nameChildren)];
+                        if (claims.length > 0) {
+                            const more = claims.length > 1 ? " (+" + (claims.length - 1) + " more)" : "";
+                            leftChildren.push(
+                                ui.text(claimInlineSummary(claims[0]) + more, {
+                                    key: "claim-line:" + m.key,
+                                    size: 12,
+                                    weight: "regular",
+                                    lineHeight: 16,
+                                    color: "text-muted",
+                                    truncate: true,
+                                }),
+                            );
+                        }
                         if (subtitle) {
                             leftChildren.push(ui.text(subtitle, Object.assign({ key: "sub:" + m.key }, SUBTITLE_TEXT)));
                         }
@@ -1216,7 +1326,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         const rowProps = {
                             key: "row:" + m.key,
                             w: "full",
-                            h: subtitle ? 64 : 60,
+                            h: claims.length > 0 ? 74 : subtitle ? 64 : 60,
                             gap: 24,
                             align: "center",
                         };
@@ -1281,15 +1391,31 @@ module.exports = plugin.defineWindow((ctx) => {
                     ]);
                 }
 
-                return ui.col({ w: "full", h: "full", fill: "bg-base" }, [
+                const children = [
                     ui.dialogHeader({
                         title: "Machines",
                         description: "Load per core \u00b7 Last hour",
                         wrapTitle: false,
                     }),
                     picker,
-                    body,
-                    ui.box(ROW_LINE),
+                ];
+                if (showSummary) {
+                    children.push(
+                        ui.row({ w: "full", px: 32, pt: 0, pb: 10, gap: 10, align: "center" }, [
+                            ui.text(summaryText, {
+                                size: 11,
+                                weight: "regular",
+                                lineHeight: 16,
+                                color: "text-muted",
+                                tabular: true,
+                                truncate: true,
+                            }),
+                        ]),
+                    );
+                }
+                children.push(body);
+                children.push(ui.box(ROW_LINE));
+                children.push(
                     ui.row({ w: "full", px: 24, py: 12, gap: 8, align: "center", justify: "end" }, [
                         ui.button({
                             text: "Refresh",
@@ -1315,7 +1441,8 @@ module.exports = plugin.defineWindow((ctx) => {
                             }),
                         }),
                     ]),
-                ]);
+                );
+                return ui.col({ w: "full", h: "full", fill: "bg-base" }, children);
             });
         },
     });
