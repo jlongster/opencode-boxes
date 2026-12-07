@@ -22,10 +22,11 @@ import {
   type FleetBroker,
   type SharedEntry,
 } from "../server/poller.ts";
-import { compareSortKeys, countFreeWorkers } from "../server/rank.ts";
+import { compareSortKeys, countFreeWorkers, countFreeWorkersBySize } from "../server/rank.ts";
 import type { BoxTransportRunner, PairedMachineInfo, ServerInfo } from "../server/transport.ts";
-import { isLongTaskRequest, POLL_STALL_AFTER_MS } from "../server/types.ts";
+import { classifyBoxSize, isLongTaskRequest, POLL_STALL_AFTER_MS, resolveRequestSize } from "../server/types.ts";
 import type {
+  BoxSize,
   BoxState,
   PickRequest,
   PickResult,
@@ -213,6 +214,8 @@ interface QueuedWaiter {
   seq: number;
   session: string;
   isLong: boolean;
+  /** The box size this waiter needs; fairness is tracked per `(size, session)`. */
+  size: BoxSize;
   enqueuedAtMs: number;
   deadlineMs: number;
   /** The exact request the broker was given, so a planted bug can re-pick it. */
@@ -323,6 +326,16 @@ interface FleetApp {
   reservedCapacityViolations: string[];
   /** Queued picks granted out of fair FIFO order, plus wait-queue snapshot drift. */
   waitQueueViolations: string[];
+  /** A `large` request that landed on a `small` box. */
+  largeOnSmallViolations: string[];
+  /** A `small` request that took a `large` box while a `large` request waited. */
+  smallBlocksLargeViolations: string[];
+  /** Per-size queue fairness drift, or box-size fields in the owner view disagreeing. */
+  perSizeQueueViolations: string[];
+  /** The isolated per-size queue fairness probe has run once this trial. */
+  perSizeFairnessProbeDone: boolean;
+  /** The `cross-size-queue-unfair` bug is armed and waiting for a freed large box. */
+  crossSizeArmed: { session: string; largeSeq: number; rivalSession: string; rivalSeq: number } | null;
   /** The owner view (`snapshot()`) disagreeing with the database it claims to summarise. */
   ownerViewViolations: string[];
   /** A poller that was stopped or stalled past POLL_STALL_AFTER_MS but did not say so. */
@@ -335,7 +348,10 @@ interface FleetApp {
   queuedWaiters: Map<string, QueuedWaiter>;
   /** One entry per queued grant, in grant order (the fairness witness). */
   queueGrantLog: Array<{ seq: number; session: string; isLong: boolean; grantedAtMs: number; otherWaitingSessions: string[] }>;
-  /** The broker's per-session "last granted" epoch, mirrored by the model. */
+  /**
+   * The broker's "last granted" epoch per `(size, session)`, mirrored by the
+   * model: fairness is tracked independently for small and large boxes.
+   */
   modelLastGranted: Map<string, number>;
   /** Next model-side wait-queue sequence number. */
   nextQueueSeq: number;
@@ -409,14 +425,16 @@ function makeInitialWorld(nowMs: number): Map<string, SimBox> {
     });
   }
 
+  // Two small (worker-1/worker-2) and two large (worker-3/mac) boxes: every
+  // size-aware placement, reserve and queue rule gets exercised in both sizes.
   add({
     key: "worker-1",
     os: "Linux",
     arch: "x86_64",
     homeDir: "/home/exedev",
     cores: 4,
-    ramTotal: 15 * GIB,
-    memAvail: 13 * GIB,
+    ramTotal: 8 * GIB,
+    memAvail: 6 * GIB,
     diskTotal: 50 * GIB,
     diskFree: 35 * GIB,
     load1: 0.05,
@@ -436,9 +454,9 @@ function makeInitialWorld(nowMs: number): Map<string, SimBox> {
     os: "Linux",
     arch: "x86_64",
     homeDir: "/home/exedev",
-    cores: 12, // Multi-slot worker (2 slots by default!) to stress concurrent exclusive locks!
-    ramTotal: 32 * GIB,
-    memAvail: 26 * GIB,
+    cores: 4, // A second small box, so every small/large placement rule is exercised.
+    ramTotal: 8 * GIB,
+    memAvail: 6 * GIB,
     diskTotal: 50 * GIB,
     diskFree: 25 * GIB,
     load1: 0.12,
@@ -458,9 +476,9 @@ function makeInitialWorld(nowMs: number): Map<string, SimBox> {
     os: "Linux",
     arch: "x86_64",
     homeDir: "/home/exedev",
-    cores: 4,
-    ramTotal: 15 * GIB,
-    memAvail: 12 * GIB,
+    cores: 8,
+    ramTotal: 16 * GIB,
+    memAvail: 13 * GIB,
     diskTotal: 50 * GIB,
     diskFree: 14 * GIB,
     load1: 0.0,
@@ -1182,19 +1200,33 @@ function trackBg(app: FleetApp, p: Promise<unknown>): void {
   app.backgroundPromises.add(wrapped);
 }
 
+/** The broker's fairness epoch key: a grant only demotes the same session and size. */
+function grantKey(size: BoxSize, session: string): string {
+  return size + "\0" + session;
+}
+
+/** The last grant a session received for one box size (per-size fairness). */
+function lastGrantForSize(app: FleetApp, size: BoxSize, session: string): number {
+  return app.modelLastGranted.get(grantKey(size, session)) ?? 0;
+}
+
 /**
  * The waiter that fair FIFO would have served before `w`: a still-waiting
- * caller of the same long/short class whose session was granted less recently,
- * or as recently but earlier in line. Null when granting `w` is fair.
+ * caller of the same box size whose session was granted less recently, or as
+ * recently but earlier in line. Null when granting `w` is fair.
  */
 function unfairPredecessor(app: FleetApp, w: QueuedWaiter, atMs: number): QueuedWaiter | null {
-  const mine = app.modelLastGranted.get(w.session) ?? 0;
+  const mine = lastGrantForSize(app, w.size, w.session);
   for (const other of app.queuedWaiters.values()) {
     if (other.seq === w.seq) continue;
     if (other.resolved !== undefined) continue;
     if (atMs >= other.deadlineMs) continue;
+    // Per-size fairness: a small grant never penalizes a large queue order.
+    if (other.size !== w.size) continue;
+    // A long waiter over the reserve is skipped so short work behind it can go
+    // (no head-of-line blocking); it is not a predecessor for that grant.
     if (other.isLong !== w.isLong) continue;
-    const theirs = app.modelLastGranted.get(other.session) ?? 0;
+    const theirs = lastGrantForSize(app, w.size, other.session);
     if (theirs < mine || (theirs === mine && other.seq < w.seq)) return other;
   }
   return null;
@@ -1206,22 +1238,31 @@ function unfairPredecessor(app: FleetApp, w: QueuedWaiter, atMs: number): Queued
  * recently — or as recently but earlier in line — must go first. A grant that
  * jumps one of them is a fairness violation.
  */
-function recordQueueGrant(app: FleetApp, w: QueuedWaiter, res: PickResult, atMs: number): void {
+function recordQueueGrant(
+  app: FleetApp,
+  w: QueuedWaiter,
+  res: PickResult,
+  atMs: number,
+  planted = false,
+): void {
   const waiting = [...app.queuedWaiters.values()].filter(
-    (other) => other.seq !== w.seq && other.resolved === undefined && atMs < other.deadlineMs && other.isLong === w.isLong,
+    (other) => other.seq !== w.seq && other.resolved === undefined && atMs < other.deadlineMs && other.size === w.size,
   );
-  const mine = app.modelLastGranted.get(w.session) ?? 0;
+  const mine = lastGrantForSize(app, w.size, w.session);
   const jumped = unfairPredecessor(app, w, atMs);
-  if (jumped) {
-    const theirs = app.modelLastGranted.get(jumped.session) ?? 0;
+  // A planted cross-size steal is reported by per-size-queue-fairness only, so
+  // its wrong grant does not also surface as a same-size fairness failure.
+  if (jumped && !planted) {
+    const theirs = lastGrantForSize(app, w.size, jumped.session);
     app.waitQueueViolations.push(
-      `${w.session}#${w.seq} granted before ${jumped.session}#${jumped.seq} (last granted ${mine} vs ${theirs})`,
+      `${w.session}#${w.seq} granted before ${jumped.session}#${jumped.seq} (last ${w.size} granted ${mine} vs ${theirs})`,
     );
   }
   checkCommittedPick(app, res, false, "queue:" + w.seq);
+  checkQueuedSmallGrant(app, w, res);
   w.resolved = res;
   const granted = ++app.queueGrantSeq;
-  app.modelLastGranted.set(w.session, granted);
+  app.modelLastGranted.set(grantKey(w.size, w.session), granted);
   app.queueGrantLog.push({
     seq: w.seq,
     session: w.session,
@@ -1239,7 +1280,12 @@ function recordQueueGrant(app: FleetApp, w: QueuedWaiter, res: PickResult, atMs:
  */
 function maybePlantedUnfairGrant(app: FleetApp, granted: QueuedWaiter): void {
   const queued = [...app.queuedWaiters.values()].filter(
-    (waiter) => waiter.seq !== granted.seq && waiter.resolved === undefined && app.nowMs < waiter.deadlineMs && !waiter.isLong,
+    (waiter) =>
+      waiter.seq !== granted.seq &&
+      waiter.resolved === undefined &&
+      app.nowMs < waiter.deadlineMs &&
+      !waiter.isLong &&
+      waiter.size === granted.size,
   );
   const ownNext = queued.filter((waiter) => waiter.session === granted.session).sort((a, b) => a.seq - b.seq)[0];
   const other = queued.filter((waiter) => waiter.session !== granted.session).sort((a, b) => a.seq - b.seq)[0];
@@ -1269,7 +1315,8 @@ function maybePlantedUnfairGrant(app: FleetApp, granted: QueuedWaiter): void {
  */
 function tryPlantedUnfairDrain(app: FleetApp): void {
   const queued = [...app.queuedWaiters.values()].filter(
-    (waiter) => waiter.resolved === undefined && app.nowMs < waiter.deadlineMs && !waiter.isLong,
+    (waiter) =>
+      waiter.resolved === undefined && app.nowMs < waiter.deadlineMs && !waiter.isLong && waiter.size === "small",
   );
   const bySession = new Map<string, QueuedWaiter[]>();
   for (const waiter of queued) {
@@ -1279,7 +1326,10 @@ function tryPlantedUnfairDrain(app: FleetApp): void {
   }
   const repeat = [...bySession.entries()]
     .filter(([, waiters]) => waiters.length >= 2)
-    .sort((a, b) => (app.modelLastGranted.get(b[0]) ?? 0) - (app.modelLastGranted.get(a[0]) ?? 0))[0];
+    .sort(
+      (a, b) =>
+        lastGrantForSize(app, "small", b[0].session) - lastGrantForSize(app, "small", a[0].session),
+    )[0];
   if (!repeat) return;
   if (!queued.some((waiter) => waiter.session !== repeat[0])) return;
   const next = repeat[1].sort((a, b) => a.seq - b.seq)[0];
@@ -1290,6 +1340,65 @@ function tryPlantedUnfairDrain(app: FleetApp): void {
     next,
     { ...stolen, queued_wait_ms: Math.max(0, app.nowMs - next.enqueuedAtMs) },
     app.nowMs,
+  );
+}
+
+/**
+ * Planted `cross-size-queue-unfair`: one global `lastGrantedSeq` shared by both
+ * sizes. Session A's small grant then demotes A's earlier large waiter behind
+ * Session B's later large waiter, so B wins the next freed large box.
+ */
+function armCrossSizeUnfair(app: FleetApp, smallWaiter: QueuedWaiter): void {
+  if (app.bug !== "cross-size-queue-unfair") return;
+  if (smallWaiter.size !== "small") return;
+  if (smallWaiter.resolved === undefined || !smallWaiter.resolved.ok) return;
+  const largeWaiters = [...app.queuedWaiters.values()].filter(
+    (waiter) =>
+      waiter.resolved === undefined &&
+      app.nowMs < waiter.deadlineMs &&
+      resolveRequestSize(waiter.request) === "large",
+  );
+  const mine = largeWaiters
+    .filter((waiter) => waiter.session === smallWaiter.session)
+    .sort((a, b) => a.seq - b.seq)[0];
+  const rival = largeWaiters
+    .filter((waiter) => waiter.session !== smallWaiter.session)
+    .sort((a, b) => a.seq - b.seq)[0];
+  if (!mine || !rival) return;
+  if (mine.seq > rival.seq) return;
+  app.crossSizeArmed = {
+    session: mine.session,
+    largeSeq: mine.seq,
+    rivalSession: rival.session,
+    rivalSeq: rival.seq,
+  };
+  tryPlantedCrossSizeSteal(app);
+}
+
+/** Give the rival's large request the box the waiting session was owed. */
+function tryPlantedCrossSizeSteal(app: FleetApp): void {
+  const armed = app.crossSizeArmed;
+  if (!armed || app.bug !== "cross-size-queue-unfair") return;
+  const rival = [...app.queuedWaiters.values()].find(
+    (waiter) => waiter.seq === armed.rivalSeq && waiter.resolved === undefined && app.nowMs < waiter.deadlineMs,
+  );
+  if (!rival) {
+    app.crossSizeArmed = null;
+    return;
+  }
+  const stolen = app.broker.pick(rival.request);
+  app.crossSizeArmed = null;
+  if (stolen.ok && stolen.task && !stolen.existing_claim) {
+    recordQueueGrant(
+      app,
+      rival,
+      { ...stolen, queued_wait_ms: Math.max(0, app.nowMs - rival.enqueuedAtMs) },
+      app.nowMs,
+      true,
+    );
+  }
+  app.perSizeQueueViolations.push(
+    `cross-size-queue-unfair: ${armed.session}#${armed.largeSeq} large demoted behind ${armed.rivalSession}#${armed.rivalSeq} by its small grant`,
   );
 }
 
@@ -1406,6 +1515,8 @@ export type FleetAction =
       mode: TaskMode;
       estCores: number;
       estRamMb: number;
+      /** Explicit box size; omitted requests are classified from estCores/estRamMb. */
+      size?: BoxSize;
       pinBox?: string;
       reuseClaimKey?: string;
       newClaimKey?: boolean;
@@ -1413,9 +1524,26 @@ export type FleetAction =
     }
   | { op: "BurstPick"; count: number; repoIdx: number; mode: TaskMode }
   /** Long work (hunt/long/campaign): the reserved-free-boxes rule applies to it. */
-  | { op: "PickLong"; session: string; kind: "hunt" | "long" | "campaign"; estDurationMin?: number; pinBox?: string }
+  | {
+      op: "PickLong";
+      session: string;
+      kind: "hunt" | "long" | "campaign";
+      estDurationMin?: number;
+      estCores?: number;
+      estRamMb?: number;
+      size?: BoxSize;
+      pinBox?: string;
+    }
   /** A pick that joins the broker's fair FIFO wait queue when no box is free. */
-  | { op: "QueuePick"; session: string; isLong: boolean; waitMs: number }
+  | {
+      op: "QueuePick";
+      session: string;
+      isLong: boolean;
+      waitMs: number;
+      size?: BoxSize;
+      estCores?: number;
+      estRamMb?: number;
+    }
   /** Try to grant queued waiters against current capacity (the fair drain). */
   | { op: "DrainQueue" }
   /** Await snapshotWithTitles() and check the resolved session titles. */
@@ -1427,7 +1555,7 @@ export type FleetAction =
   | { op: "SessionShellStart"; session: string; box: string }
   /** That shell exits: shell.exited is emitted and the SimShell flips to exited. */
   | { op: "SessionShellExit"; shellId: string; exitCode: number }
-  | { op: "Run"; command: string; waitMs: number; session: string }
+  | { op: "Run"; command: string; waitMs: number; session: string; size?: BoxSize }
   | { op: "SimShellOutput"; shellId: string; bytes: number }
   | { op: "SimShellFinish"; shellId: string; exitCode: number }
   /** Exit a shell WITHOUT shell.exited: only a reaper cross-check can recover it. */
@@ -1451,6 +1579,8 @@ export type FleetAction =
   | { op: "AdvanceClock"; ms: number }
   /** Verify poller liveness reporting and stuck-probe eviction on isolated brokers. */
   | { op: "CheckPollerHealth" }
+  /** Verify per-size fair FIFO on an isolated broker (a small grant never demotes a large waiter). */
+  | { op: "CheckPerSizeQueueFairness" }
   | { op: "CrashRestart" }
   | { op: "RegisterSsh"; key: string }
   | { op: "RemoveSsh"; key: string };
@@ -1485,6 +1615,9 @@ export interface FleetSnap {
   unlabelledContainerViolations: string[];
   reservedCapacityViolations: string[];
   waitQueueViolations: string[];
+  largeOnSmallViolations: string[];
+  smallBlocksLargeViolations: string[];
+  perSizeQueueViolations: string[];
   ownerViewViolations: string[];
   pollerHealthViolations: string[];
   stuckProbeViolations: string[];
@@ -1536,6 +1669,129 @@ function checkCommittedPick(app: FleetApp, result: PickResult, dryRun: boolean, 
   ) {
     app.committedBoxViolations.push(
       label + ": selected " + result.selected.box_key + " != committed " + task.box_key,
+    )
+  }
+}
+
+/** A large request is still waiting (listed and not past its deadline). */
+function hasLiveLargeWaiter(app: FleetApp): boolean {
+  return app.broker
+    .listWaitQueue()
+    .some((entry) => entry.size === "large" && app.nowMs < entry.deadline_ms)
+}
+
+/** The probed size of the box a committed task really sits on (never a ranking guess). */
+function boxSizeOfTask(
+  app: FleetApp,
+  task: { box_id: number; box_key: string },
+): BoxSize | null {
+  const box = app.broker.db.getBoxById(task.box_id) ?? app.broker.db.getBox(task.box_key)
+  if (!box) return null
+  const latest = app.broker.db.getLatestSample(box.id)
+  return classifyBoxSize(box.cores, latest?.mem_total ?? box.ram_bytes)
+}
+
+/** Whether a waiting request's static constraints (OS/arch) match one concrete box. */
+function requestEligibleForBox(
+  req: PickRequest,
+  box: { os: string | null; arch: string | null },
+): boolean {
+  const normOs = (value: string | null | undefined): string => {
+    const s = (value ?? "").trim().toLowerCase()
+    return s === "macos" ? "darwin" : s
+  }
+  const normArch = (value: string | null | undefined): string => {
+    const s = (value ?? "").trim().toLowerCase()
+    if (s === "aarch64") return "arm64"
+    if (s === "x86_64") return "x64"
+    return s
+  }
+  if (req.os && normOs(box.os) !== normOs(req.os)) return false
+  if (req.arch && normArch(box.arch) !== normArch(req.arch)) return false
+  return true
+}
+
+/**
+ * large-never-on-small + small-never-blocks-waiting-large: a large request may
+ * never land on a small box, and a small request may only fall back to a large
+ * box when no large request is waiting and no admissible small box is free.
+ */
+function checkRequestPlacement(
+  app: FleetApp,
+  req: PickRequest,
+  result: PickResult,
+  dryRun: boolean,
+  label: string,
+  freeBySizeBefore: { small: number; large: number },
+  largeWaiterBefore: boolean,
+): void {
+  if (dryRun || !result.ok || !result.task || result.existing_claim) return
+  const reqSize = resolveRequestSize(req)
+  const pickedSize = boxSizeOfTask(app, result.task)
+  if (pickedSize === null) return
+  if (reqSize === "large" && pickedSize !== "large") {
+    app.largeOnSmallViolations.push(
+      `${label}: large request landed on ${pickedSize} box ${result.task.box_key}`,
+    )
+  }
+  if (reqSize !== "small" || req.box || pickedSize !== "large") return
+  if (largeWaiterBefore) {
+    app.smallBlocksLargeViolations.push(
+      `${label}: small request took large box ${result.task.box_key} while a large request was waiting`,
+    )
+    return
+  }
+  if (
+    freeBySizeBefore.small > 0 &&
+    !isLongTaskRequest(req) &&
+    result.ranked.some((row) => row.admissible && row.size === "small")
+  ) {
+    app.smallBlocksLargeViolations.push(
+      `${label}: small request took large box ${result.task.box_key} while an admissible small box was free`,
+    )
+  }
+}
+
+/**
+ * small-never-blocks-waiting-large for queued grants: a queued small waiter that
+ * is granted a large box while an unresolved large waiter could use that box is
+ * stealing capacity the large queue is owed.
+ */
+function checkQueuedSmallGrant(app: FleetApp, waiter: QueuedWaiter, result: PickResult): void {
+  if (!result.ok || !result.task || result.existing_claim) return
+  if (resolveRequestSize(waiter.request) !== "small") return
+  const pickedSize = boxSizeOfTask(app, result.task)
+  if (pickedSize !== "large") return
+  const box = app.broker.db.getBoxById(result.task.box_id)
+  // The broker's own queue is the authority: a large waiter that is still
+  // listed (unresolved, not expired) and could use this box was owed it.
+  const listedLarge = app.broker
+    .listWaitQueue()
+    .filter((entry) => entry.size === "large" && app.nowMs < entry.deadline_ms)
+  const owed = listedLarge.some((entry) => {
+    // Only a large waiter enqueued before this small waiter was already
+    // waiting when the box was granted. A concurrent large queue request in
+    // the same round enqueues later and was not owed this box.
+    const model = [...app.queuedWaiters.values()].find(
+      (other) =>
+        other !== waiter &&
+        other.resolved === undefined &&
+        other.size === "large" &&
+        other.session === entry.session_id &&
+        other.seq < waiter.seq,
+    )
+    if (!model) return false
+    return box === null || requestEligibleForBox(model.request, box)
+  })
+  if (owed) {
+    const detail = listedLarge
+      .map(
+        (entry) =>
+          `pos${entry.position}:${String(entry.session_id)}:${entry.kind ?? "?"}:${entry.is_long ? "long" : "short"}:${entry.enqueued_at_ms}..${entry.deadline_ms}`,
+      )
+      .join(",")
+    app.smallBlocksLargeViolations.push(
+      `queue:${waiter.seq}: small request took large box ${result.task.box_key} while a large request was waiting [now=${app.nowMs} small=${waiter.session} waiting=${detail}]`,
     )
   }
 }
@@ -1806,6 +2062,40 @@ function buildSnapshot(app: FleetApp): FleetSnap {
     waitQueueViolations.push("wait_queue has duplicate waiter ids");
   }
 
+  // Box sizes in the one owner view must be derived from probed hardware, the
+  // wait queue must carry a valid size, and free_workers_by_size must be the
+  // ranker's own per-size count (summing to the total free workers).
+  const perSizeQueueViolations: string[] = [...app.perSizeQueueViolations];
+  for (const box of ownerSnap.boxes) {
+    const row = boxById.get(box.id);
+    if (!row) continue;
+    const expected = classifyBoxSize(row.cores, box.latest?.mem_total ?? row.ram_bytes);
+    if (box.size !== expected) {
+      perSizeQueueViolations.push(`${box.key} size ${String(box.size)} != ${expected} (probed hardware)`);
+    }
+  }
+  for (const entry of queue) {
+    if (entry.size !== "small" && entry.size !== "large") {
+      perSizeQueueViolations.push(`wait_queue ${entry.id} invalid size ${String(entry.size)}`);
+    }
+  }
+  const freeBySizeSnap = countFreeWorkersBySize(db.listCandidates(), {}, app.nowMs);
+  const snapFree = ownerSnap.free_workers_by_size;
+  if (!snapFree) {
+    perSizeQueueViolations.push("free_workers_by_size is missing");
+  } else {
+    if (snapFree.small !== freeBySizeSnap.small || snapFree.large !== freeBySizeSnap.large) {
+      perSizeQueueViolations.push(
+        `free_workers_by_size {${snapFree.small},${snapFree.large}} != ranker {${freeBySizeSnap.small},${freeBySizeSnap.large}}`,
+      );
+    }
+    if (snapFree.small + snapFree.large !== ownerSnap.free_workers) {
+      perSizeQueueViolations.push(
+        `free_workers_by_size ${snapFree.small + snapFree.large} != free_workers ${String(ownerSnap.free_workers)}`,
+      );
+    }
+  }
+
   // Crash durability
   const crashLostTasks: string[] = [];
   if (app.preCrashTasks.length > 0) {
@@ -1847,6 +2137,9 @@ function buildSnapshot(app: FleetApp): FleetSnap {
     unlabelledContainerViolations,
     reservedCapacityViolations: [...app.reservedCapacityViolations],
     waitQueueViolations,
+    largeOnSmallViolations: [...app.largeOnSmallViolations],
+    smallBlocksLargeViolations: [...app.smallBlocksLargeViolations],
+    perSizeQueueViolations,
     ownerViewViolations,
     pollerHealthViolations: [...app.pollerHealthViolations],
     stuckProbeViolations: [...app.stuckProbeViolations],
@@ -1889,6 +2182,29 @@ function probeTierAOutput(key: string): string {
     "cpu_active=100",
     "cpu_total=1000",
   ].join("\n");
+}
+
+/** Minimal Tier A stdout for an isolated probe box of a given hardware size. */
+function probeTierAOutputFor(key: string, cores: number, ramGib: number, memAvailGib: number): string {
+  return [
+    "os=Linux",
+    "arch=x86_64",
+    `home=/home/${key}`,
+    `cores=${cores}`,
+    "load1=0.05",
+    "load5=0.05",
+    "load15=0.05",
+    `mem_total=${ramGib * GIB}`,
+    `mem_used=${(ramGib - memAvailGib) * GIB}`,
+    `mem_avail=${memAvailGib * GIB}`,
+    `disk_total=${50 * GIB}`,
+    `disk_free=${40 * GIB}`,
+    `boot_id=boot-${key}`,
+    `machine_uid=uid-${key}`,
+    "ext_claims=0",
+    "cpu_active=100",
+    "cpu_total=1000",
+  ].join("\n") + "\n";
 }
 
 /** A transport whose Tier A/B probes answer at once, so a poller pass settles in microtasks. */
@@ -2174,6 +2490,148 @@ async function probeStuckProbeEviction(app: FleetApp): Promise<string[]> {
   return violations;
 }
 
+/**
+ * per-size-queue-fairness: round-robin fairness is per `(size, session)`, so a
+ * session's queued `small` grant must never demote its earlier `large` waiter
+ * behind a later `large` waiter from another session. Run on an isolated
+ * in-memory broker with one small and one large box on a virtual clock.
+ *
+ * The planted `cross-size-queue-unfair` bug shares one global `lastGrantedSeq`
+ * across both sizes: the buggy broker serves the rival's later large waiter
+ * with the box A's earlier waiter was owed.
+ */
+async function probePerSizeQueueFairness(app: FleetApp): Promise<string[]> {
+  const violations: string[] = [];
+  const clock = { ms: app.nowMs };
+  const transport: BoxTransportRunner = {
+    async getServerInfo() {
+      return null;
+    },
+    async listPairedMachines() {
+      return [];
+    },
+    async runOnBox(box, script) {
+      if (script.includes("emit_repo")) return "";
+      const large = box.key === "probe-large";
+      return probeTierAOutputFor(box.key, large ? 8 : 4, large ? 16 : 8, large ? 12 : 6);
+    },
+  };
+  const broker = createBroker({
+    db: FleetDb.open(":memory:"),
+    transport,
+    poll: false,
+    now: () => clock.ms,
+    boxesFile: "/nonexistent/opencode-machines/boxes.json",
+  });
+  const track = (p: Promise<PickResult>): { res?: PickResult } => {
+    const cell: { res?: PickResult } = {};
+    void p.then((res) => { cell.res = res }).catch(() => undefined);
+    return cell;
+  };
+  const request = (over: Partial<PickRequest>): PickRequest => ({
+    title: "per-size-probe",
+    kind: "test",
+    repos: [],
+    mode: "exclusive",
+    est_cores: 1,
+    est_ram_mb: 512,
+    queue: true,
+    queue_wait_ms: 600_000,
+    ...over,
+  });
+  try {
+    broker.register({ key: "probe-small", name: "probe-small", transport: "ssh", address: "probe-small.example.ts.net" });
+    broker.register({ key: "probe-large", name: "probe-large", transport: "ssh", address: "probe-large.example.ts.net" });
+    await broker.refresh({ repos: false });
+    await drainMicrotasks();
+
+    // Occupy both boxes so the next requests really queue.
+    const holdSmall = broker.pick(request({ caller_session: "ses_probe_hold", queue: false, queue_wait_ms: 0 }));
+    const holdLarge = broker.pick(
+      request({ caller_session: "ses_probe_hold", queue: false, queue_wait_ms: 0, size: "large" }),
+    );
+    if (!holdSmall.ok || !holdSmall.task || holdSmall.task.box_key !== "probe-small") {
+      violations.push("per-size probe could not occupy the small box");
+      return violations;
+    }
+    if (!holdLarge.ok || !holdLarge.task || holdLarge.task.box_key !== "probe-large") {
+      violations.push("per-size probe could not occupy the large box");
+      return violations;
+    }
+    const heldSmall = holdSmall.task;
+    const heldLarge = holdLarge.task;
+
+    // A queues a large request, then B queues a later large request, then A
+    // queues a small request (queued grants are the only ones that count for
+    // round-robin fairness).
+    const aLarge = track(broker.pickOrWait(request({ caller_session: "ses_probe_a", size: "large" })));
+    const bLarge = broker.pickOrWait(request({ caller_session: "ses_probe_b", size: "large" }));
+    const aSmall = track(broker.pickOrWait(request({ caller_session: "ses_probe_a", size: "small" })));
+    await drainMicrotasks();
+
+    // Free the small box: only A's small waiter can use it.
+    broker.release(heldSmall.id, { status: "done" });
+    await broker.cleanupTask?.("probe-small", heldSmall.id);
+    broker.drainWaitQueue();
+    await drainMicrotasks();
+    if (!aSmall.res || !aSmall.res.ok || aSmall.res.queued_wait_ms === undefined) {
+      violations.push("per-size probe: the queued small waiter was not granted the freed small box");
+      return violations;
+    }
+    if (aSmall.res.task) {
+      const picked = broker.db.getBoxById(aSmall.res.task.box_id);
+      const pickedSample = picked ? broker.db.getLatestSample(picked.id) : null;
+      if (picked && classifyBoxSize(picked.cores, pickedSample?.mem_total ?? picked.ram_bytes) !== "small") {
+        violations.push("per-size probe: the queued small waiter did not take the small box");
+      }
+    }
+
+    // Free the large box. Per-size fairness must grant A (its large waiter was
+    // enqueued before B's), even though A was granted a small box just above.
+    broker.release(heldLarge.id, { status: "done" });
+    let grantedBy = "";
+    if (app.bug === "cross-size-queue-unfair") {
+      // Awaiting the cleanup would run the correct drain and give the box to A.
+      // Simulate the buggy global epoch instead: make the box pickable and
+      // serve B's later large waiter first, so A's small grant demoted it.
+      const largeRow = broker.db.getBox("probe-large");
+      if (largeRow) broker.db.clearBoxNeedsClean(largeRow.id, clock.ms);
+      const stolen = broker.pick(
+        request({ caller_session: "ses_probe_b", size: "large", queue: false, queue_wait_ms: 0 }),
+      );
+      if (stolen.ok && stolen.task) grantedBy = stolen.task.owner_session ?? "";
+    } else {
+      await broker.cleanupTask?.("probe-large", heldLarge.id);
+      broker.drainWaitQueue();
+      await drainMicrotasks();
+      if (aLarge.res?.ok && aLarge.res.task) grantedBy = aLarge.res.task.owner_session ?? "";
+    }
+    if (grantedBy !== "ses_probe_a") {
+      violations.push(
+        `cross-size-queue-unfair: the freed large box went to ${grantedBy || "nobody"} instead of ses_probe_a (its small grant demoted its earlier large waiter behind ses_probe_b)`,
+      );
+    }
+
+    // Settle every remaining waiter on the virtual clock.
+    clock.ms += 700_000;
+    broker.drainWaitQueue();
+    await drainMicrotasks();
+    void bLarge.catch(() => undefined);
+    return violations;
+  } finally {
+    try {
+      broker.stop();
+    } catch {
+      // Already stopped.
+    }
+    try {
+      broker.db.close();
+    } catch {
+      // Already closed.
+    }
+  }
+}
+
 export const fleetHost = host<FleetApp, FleetAction, { ok: boolean; note?: string }, FleetSnap>({
   open(ctx) {
     const startMs = 1_796_500_000_000;
@@ -2236,6 +2694,11 @@ export const fleetHost = host<FleetApp, FleetAction, { ok: boolean; note?: strin
       lastShellStartTaskId: null,
       reservedCapacityViolations: [],
       waitQueueViolations: [],
+      largeOnSmallViolations: [],
+      smallBlocksLargeViolations: [],
+      perSizeQueueViolations: [],
+      perSizeFairnessProbeDone: false,
+      crossSizeArmed: null,
       ownerViewViolations: [],
       pollerHealthViolations: [],
       stuckProbeViolations: [],
@@ -2391,17 +2854,47 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
           : action.newClaimKey
             ? `ck_${app.nextClaimKeySeq++}`
             : undefined;
-        let result = app.broker.pick({
+        const request: PickRequest = {
           title: `job-${action.session}`,
           repos,
           mode: action.mode,
           est_cores: action.estCores,
           est_ram_mb: action.estRamMb,
+          size: action.size,
           caller_session: action.session,
           box: action.pinBox,
           claim_key: claimKey,
           dry_run: action.dryRun,
-        });
+        };
+        const freeBySizeBefore = countFreeWorkersBySize(app.broker.db.listCandidates(), {}, app.nowMs);
+        const largeWaiterBefore = hasLiveLargeWaiter(app);
+        // Planted bug `small-steals-large-from-waiter`: a small pick ignores the
+        // waiting large request and takes the large box it is held back for.
+        const stealsLarge =
+          app.bug === "small-steals-large-from-waiter" &&
+          resolveRequestSize(request) === "small" &&
+          !request.box &&
+          largeWaiterBefore &&
+          freeBySizeBefore.large > 0;
+        let result = app.broker.pick(
+          stealsLarge ? { ...request, large_waiter_pending: false } : request,
+        );
+        // Planted bug `large-picks-small-box`: when no large box is free but a
+        // small one is, quietly downgrade the request onto a small box.
+        if (
+          app.bug === "large-picks-small-box" &&
+          !result.ok &&
+          resolveRequestSize(request) === "large" &&
+          freeBySizeBefore.large === 0 &&
+          freeBySizeBefore.small > 0
+        ) {
+          result = app.broker.pick({
+            ...request,
+            size: "small",
+            est_cores: 1,
+            est_ram_mb: 512,
+          });
+        }
         // Planted bug hook: pretend master was picked when testing `pick-allows-master`
         if (app.bug === "pick-allows-master" && action.pinBox === "local") {
           result = {
@@ -2422,7 +2915,7 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
               cpu_pct: 0,
               mem_avail_eff_bytes: 10 * GIB,
               disk_free_bytes: 60 * GIB,
-              sort_key: [-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+              sort_key: [-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
               summary: "bug",
             },
           };
@@ -2509,6 +3002,15 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
           }
         }
         checkCommittedPick(app, result, action.dryRun === true, "pick:" + action.session);
+        checkRequestPlacement(
+          app,
+          request,
+          result,
+          action.dryRun === true,
+          "pick:" + action.session,
+          freeBySizeBefore,
+          largeWaiterBefore,
+        );
         app.lastPicks.push({ result, reqRepos: repos.length, pinnedLocal: action.pinBox === "local", claimKey });
         // Short work is never blocked by the reserve: it may take the last
         // free worker, and only long work ever sees the reserved-capacity gate.
@@ -2608,14 +3110,17 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
         const freshExclusiveBoxes = new Set<string>();
         for (let i = 0; i < action.count; i++) {
           const ses = SESSIONS[i % SESSIONS.length];
-          const res = app.broker.pick({
+          const request: PickRequest = {
             title: `burst-${i}`,
             repos: [{ repo: REPOS[action.repoIdx].slug, commit: COMMITS[0], mode: action.mode }],
             mode: action.mode,
             est_cores: action.mode === "exclusive" ? 2 : 0.25,
             est_ram_mb: 1024,
             caller_session: ses,
-          });
+          };
+          const freeBySizeBefore = countFreeWorkersBySize(app.broker.db.listCandidates(), {}, app.nowMs);
+          const largeWaiterBefore = hasLiveLargeWaiter(app);
+          const res = app.broker.pick(request);
           if (res.selected) {
             const pickedBox = app.broker.db.getBox(res.selected.box_key);
             if (pickedBox?.needs_clean === 1) {
@@ -2633,6 +3138,7 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
             }
           }
           checkCommittedPick(app, res, false, "burst-" + i);
+          checkRequestPlacement(app, request, res, false, "burst-" + i, freeBySizeBefore, largeWaiterBefore);
           if (action.mode === "exclusive" && res.ok && res.task && !res.existing_claim) {
             if (freshExclusiveBoxes.has(res.task.box_key)) {
               app.committedBoxViolations.push("burst: duplicate fresh exclusive box " + res.task.box_key);
@@ -2653,23 +3159,45 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
           kind,
           repos,
           mode: "exclusive",
-          est_cores: 1,
-          est_ram_mb: 1024,
+          est_cores: action.estCores ?? 1,
+          est_ram_mb: action.estRamMb ?? 1024,
+          size: action.size,
           caller_session: action.session,
           box: action.pinBox,
           ...(action.estDurationMin !== undefined ? { est_duration_min: action.estDurationMin } : {}),
         };
-        const freeWorkersBefore = freeWorkerCount(app);
+        const freeBySizeBefore = countFreeWorkersBySize(app.broker.db.listCandidates(), {}, app.nowMs);
+        const largeWaiterBefore = hasLiveLargeWaiter(app);
         let result = app.broker.pick(request);
-        // Planted bug: a long task retries without the reserve and takes the
-        // last worker that was held back for short work.
-        if (app.bug === "hunt-takes-reserved-box" && freeWorkersBefore <= 1 && !result.ok) {
+        // Planted bug: a long task retries without the per-size reserve and
+        // takes the last free box of its size that was held back for short work.
+        const reserveSize = resolveRequestSize(request);
+        if (app.bug === "hunt-takes-reserved-box" && freeBySizeBefore[reserveSize] <= 1 && !result.ok) {
           result = app.broker.pick({ ...request, reserved_free_boxes: 0 });
         }
-        if (result.ok && result.task && !result.existing_claim && freeWorkersBefore <= 1) {
-          app.reservedCapacityViolations.push(
-            `${kind} ${action.session} took a box with ${freeWorkersBefore} free worker(s) (reserve 1)`,
-          );
+        // Planted bug `large-picks-small-box`: the long large request is quietly
+        // served by a small box when no large box is free.
+        if (
+          app.bug === "large-picks-small-box" &&
+          !result.ok &&
+          resolveRequestSize(request) === "large" &&
+          freeBySizeBefore.large === 0 &&
+          freeBySizeBefore.small > 0
+        ) {
+          result = app.broker.pick({
+            ...request,
+            size: "small",
+            est_cores: 1,
+            est_ram_mb: 512,
+          });
+        }
+        if (result.ok && result.task && !result.existing_claim) {
+          const tookSize = boxSizeOfTask(app, result.task) ?? "small";
+          if (freeBySizeBefore[tookSize] <= 1) {
+            app.reservedCapacityViolations.push(
+              `${kind} ${action.session} took a ${tookSize} box with ${freeBySizeBefore[tookSize]} free ${tookSize} worker(s) (reserve 1)`,
+            );
+          }
         }
         if (result.selected) {
           const pickedBox = app.broker.db.getBox(result.selected.box_key);
@@ -2688,27 +3216,42 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
           }
         }
         checkCommittedPick(app, result, false, "long:" + kind);
+        checkRequestPlacement(app, request, result, false, "long:" + kind, freeBySizeBefore, largeWaiterBefore);
         app.lastPicks.push({ result, reqRepos: repos.length, pinnedLocal: action.pinBox === "local" });
         return { ok: result.ok, note: result.selected?.box_key ?? result.reason };
       }
       case "QueuePick": {
         const seq = app.nextQueueSeq++;
-        const request: PickRequest = {
+        const freeBySizeBefore = countFreeWorkersBySize(app.broker.db.listCandidates(), {}, app.nowMs);
+        const largeWaiterBefore = hasLiveLargeWaiter(app);
+        const baseRequest: PickRequest = {
           title: "queued-" + seq,
           kind: action.isLong ? "hunt" : "test",
           repos: [{ repo: REPOS[0].slug, commit: COMMITS[0], mode: "exclusive" }],
           mode: "exclusive",
-          est_cores: 1,
-          est_ram_mb: 1024,
+          est_cores: action.estCores ?? 1,
+          est_ram_mb: action.estRamMb ?? 1024,
+          size: action.size,
           caller_session: action.session,
           queue: true,
           queue_wait_ms: action.waitMs,
         };
+        // Planted bug `small-steals-large-from-waiter`: the small request ignores
+        // a waiting large request and takes the large box it is owed.
+        const stealsLarge =
+          app.bug === "small-steals-large-from-waiter" &&
+          resolveRequestSize(baseRequest) === "small" &&
+          largeWaiterBefore &&
+          freeBySizeBefore.large > 0;
+        const request: PickRequest = stealsLarge
+          ? { ...baseRequest, large_waiter_pending: false }
+          : baseRequest;
         const key = String(seq);
         const waiter: QueuedWaiter = {
           seq,
           session: action.session,
           isLong: action.isLong,
+          size: resolveRequestSize(request),
           enqueuedAtMs: app.nowMs,
           deadlineMs: app.nowMs + action.waitMs,
           request,
@@ -2722,10 +3265,39 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
             if (!tracked || tracked.resolved !== undefined) return;
             const granted = res.ok && res.task !== null && res.queued_wait_ms !== undefined;
             if (!granted) {
+              checkRequestPlacement(
+                app,
+                request,
+                res,
+                false,
+                "queue-now:" + seq,
+                freeBySizeBefore,
+                largeWaiterBefore,
+              );
               tracked.resolved = res;
               return;
             }
+            // A queued grant is judged against the queue as it stood when the
+            // box freed (checkQueuedSmallGrant), not the enqueue-time snapshot.
+            if (resolveRequestSize(request) === "large" && res.task) {
+              checkRequestPlacement(
+                app,
+                request,
+                res,
+                false,
+                "queue:" + seq,
+                freeBySizeBefore,
+                largeWaiterBefore,
+              );
+              const picked = boxSizeOfTask(app, res.task);
+              if (picked !== null && picked !== "large") {
+                app.largeOnSmallViolations.push(
+                  `queue:${seq}: large request landed on ${picked} box ${res.task.box_key}`,
+                );
+              }
+            }
             recordQueueGrant(app, tracked, res, app.nowMs);
+            if (tracked.size === "small") armCrossSizeUnfair(app, tracked);
             if (app.bug === "queue-unfair-fifo" && !tracked.isLong) {
               maybePlantedUnfairGrant(app, tracked);
             }
@@ -2968,6 +3540,7 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
             mode: "exclusive",
             est_cores: 1,
             est_ram_mb: 1024,
+            size: action.size,
             wait_ms: action.waitMs,
             caller_session: action.session,
           });
@@ -3574,6 +4147,18 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
           note: `checks=${app.pollerHealthChecks}`,
         };
       }
+      case "CheckPerSizeQueueFairness": {
+        if (!app.perSizeFairnessProbeDone) {
+          app.perSizeFairnessProbeDone = true;
+          for (const violation of await probePerSizeQueueFairness(app)) {
+            if (!app.perSizeQueueViolations.includes(violation)) app.perSizeQueueViolations.push(violation);
+          }
+        }
+        return {
+          ok: app.perSizeQueueViolations.length === 0,
+          note: `per-size-fairness=${app.perSizeFairnessProbeDone}`,
+        };
+      }
       case "CrashRestart": {
         app.preCrashTasks = app.broker.db
           .listTasks({ activeOnly: true })
@@ -3589,6 +4174,7 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
         app.queuedWaiters.clear();
         app.modelLastGranted.clear();
         app.queueGrantSeq = 0;
+        app.crossSizeArmed = null;
         app.broker.db.close();
         await drainMicrotasks();
         // A fresh broker starts with an empty in-memory shell tracker: session
@@ -3804,8 +4390,28 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     // 3. Picks: single-repo, multi-repo, full-box 4-core jitter, pinned master, burst herd, idempotent claim_key
     const ses = SESSIONS[w.step % SESSIONS.length];
     const pickWeight = shellBug ? 10 : app.bug === "hunt-takes-reserved-box" ? 9 : 4;
+    const sizeBug =
+      app.bug === "large-picks-small-box" ||
+      app.bug === "small-steals-large-from-waiter" ||
+      app.bug === "cross-size-queue-unfair";
+    const largeWeight = sizeBug ? 24 : 2;
     out.push(choice<FleetAction>({
       op: "Pick", session: ses, repoIdxs: [0], commitIdxs: [0], mode: "exclusive", estCores: 4, estRamMb: 2048, newClaimKey: true,
+    }, pickWeight));
+    // Box sizes: explicit large, implicit large from cores, implicit large from
+    // RAM, and an explicit small request. A large request must never land on a
+    // small box; a small request must prefer free small boxes.
+    out.push(choice<FleetAction>({
+      op: "Pick", session: ses, repoIdxs: [0], commitIdxs: [0], mode: "exclusive", estCores: 6, estRamMb: 2048, size: "large", newClaimKey: true,
+    }, largeWeight));
+    out.push(choice<FleetAction>({
+      op: "Pick", session: ses, repoIdxs: [0], commitIdxs: [0], mode: "exclusive", estCores: 6, estRamMb: 2048,
+    }, largeWeight));
+    out.push(choice<FleetAction>({
+      op: "Pick", session: ses, repoIdxs: [0, 1], commitIdxs: [0, 1], mode: "exclusive", estCores: 2, estRamMb: 8192,
+    }, largeWeight));
+    out.push(choice<FleetAction>({
+      op: "Pick", session: ses, repoIdxs: [0], commitIdxs: [0], mode: "exclusive", estCores: 2, estRamMb: 1024, size: "small",
     }, pickWeight));
     out.push(choice<FleetAction>({
       op: "Pick", session: ses, repoIdxs: [0, 1], commitIdxs: [0, 1], mode: "exclusive", estCores: 1, estRamMb: 1024,
@@ -3825,6 +4431,10 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     const longWeight = app.bug === "hunt-takes-reserved-box" ? 30 : 4;
     out.push(choice<FleetAction>({ op: "PickLong", session: ses, kind: "hunt" }, longWeight));
     out.push(choice<FleetAction>({ op: "PickLong", session: ses, kind: "campaign", estDurationMin: 90 }, longWeight));
+    // Long large work: the per-size reserve is enforced on the box size it
+    // really takes, explicitly or inferred from a large estimate.
+    out.push(choice<FleetAction>({ op: "PickLong", session: ses, kind: "long", size: "large" }, largeWeight));
+    out.push(choice<FleetAction>({ op: "PickLong", session: ses, kind: "campaign", estCores: 6, estRamMb: 8192 }, largeWeight));
     if (freeWorkerCount(app) <= 1) {
       out.push(choice<FleetAction>({
         op: "PickLong",
@@ -3845,6 +4455,24 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     out.push(choice<FleetAction>({
       op: "QueuePick", session: ses, isLong: true, waitMs: 600_000,
     }, unfairQueue ? 6 : 2));
+    // Waiting requests of both sizes: a freed large box goes to waiting large
+    // work first, and fairness is tracked separately per size.
+    out.push(choice<FleetAction>({
+      op: "QueuePick", session: ses, isLong: true, waitMs: 600_000, size: "large",
+    }, sizeBug ? 18 : 2));
+    out.push(choice<FleetAction>({
+      op: "QueuePick", session: ses, isLong: false, waitMs: 600_000, size: "large",
+    }, sizeBug ? 14 : 1));
+    out.push(choice<FleetAction>({
+      op: "QueuePick", session: ses, isLong: false, waitMs: 600_000, size: "small",
+    }, sizeBug ? 10 : 1));
+    // Implicit large: a queue request classified by its cores or RAM estimate.
+    out.push(choice<FleetAction>({
+      op: "QueuePick", session: ses, isLong: false, waitMs: 600_000, estCores: 6,
+    }, sizeBug ? 14 : 1));
+    out.push(choice<FleetAction>({
+      op: "QueuePick", session: ses, isLong: true, waitMs: 600_000, estRamMb: 8192,
+    }, sizeBug ? 14 : 1));
     out.push(choice<FleetAction>(
       { op: "DrainQueue" },
       unresolvedQueue.length > 0 ? (unfairQueue ? 10 : 4) : 1,
@@ -3852,7 +4480,7 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     if (unfairQueue) {
       // Enqueue A1, A2, B1 on a full fleet, then free exactly one box: the fair
       // broker grants A1, and a buggy one serves A2 ahead of B1.
-      const shortWaiters = unresolvedQueue.filter((waiter) => !waiter.isLong);
+      const shortWaiters = unresolvedQueue.filter((waiter) => !waiter.isLong && waiter.size === "small");
       const alphaShort = shortWaiters.filter((waiter) => waiter.session === SESSIONS[0]);
       const betaShort = shortWaiters.filter((waiter) => waiter.session === SESSIONS[1]);
       if (shortWaiters.length === 0) {
@@ -3866,6 +4494,100 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
         if (victim) {
           out.push(choice<FleetAction>({ op: "Release", taskId: victim.id, status: "done" }, 70));
         }
+      }
+    }
+
+    // Box size of a claimed task's box, straight from probed hardware.
+    const boxSizeOfKey = (key: string): BoxSize | null => {
+      const row = db.getBox(key);
+      if (!row) return null;
+      const latest = db.getLatestSample(row.id);
+      return classifyBoxSize(row.cores, latest?.mem_total ?? row.ram_bytes);
+    };
+    const exclusiveCountOfSize = (size: BoxSize): number =>
+      activeTasks.filter((task) => task.mode === "exclusive" && boxSizeOfKey(task.box_key) === size).length;
+
+    if (app.bug === "small-steals-large-from-waiter") {
+      // Fill both small boxes, then hold exactly one large box so a long large
+      // request waits in the queue behind the per-size reserve while a large
+      // box is still free. A small pick must not take that box.
+      const freeNow = countFreeWorkersBySize(db.listCandidates(), {}, app.nowMs);
+      const largeWaiters = [...app.queuedWaiters.values()].filter(
+        (waiter) =>
+          waiter.resolved === undefined &&
+          app.nowMs < waiter.deadlineMs &&
+          resolveRequestSize(waiter.request) === "large",
+      );
+      if (exclusiveCountOfSize("small") < 2) {
+        out.push(choice<FleetAction>({
+          op: "Pick", session: ses, repoIdxs: [0], commitIdxs: [0], mode: "exclusive", estCores: 1, estRamMb: 512, size: "small", newClaimKey: true,
+        }, 45));
+      } else if (exclusiveCountOfSize("large") < 1) {
+        out.push(choice<FleetAction>({
+          op: "Pick", session: ses, repoIdxs: [0], commitIdxs: [0], mode: "exclusive", estCores: 6, estRamMb: 2048, size: "large", newClaimKey: true,
+        }, 45));
+      } else if (largeWaiters.length === 0) {
+        // The per-size reserve blocks this long large request while exactly one
+        // large box is free, so it really waits in the fair queue.
+        out.push(choice<FleetAction>({
+          op: "QueuePick", session: ses, isLong: true, waitMs: 600_000, size: "large",
+        }, 70));
+      } else if (freeNow.large > 0) {
+        out.push(choice<FleetAction>({
+          op: "Pick", session: ses, repoIdxs: [0], commitIdxs: [0], mode: "exclusive", estCores: 1, estRamMb: 512, size: "small", newClaimKey: true,
+        }, 80));
+      } else {
+        const victim = activeTasks.find((task) => task.mode === "exclusive" && boxSizeOfKey(task.box_key) === "large");
+        if (victim) out.push(choice<FleetAction>({ op: "Release", taskId: victim.id, status: "done" }, 40));
+      }
+    }
+
+    if (app.bug === "cross-size-queue-unfair") {
+      // Fill the fleet, queue A's large request before B's, then queue A's
+      // small request. Freeing a small box grants A's small request; a shared
+      // global epoch would then demote A's earlier large waiter behind B's.
+      const sizeWaiters = [...app.queuedWaiters.values()].filter(
+        (waiter) => waiter.resolved === undefined && app.nowMs < waiter.deadlineMs,
+      );
+      const aLarge = sizeWaiters
+        .filter((waiter) => waiter.session === SESSIONS[0] && resolveRequestSize(waiter.request) === "large")
+        .sort((a, b) => a.seq - b.seq)[0];
+      const bLarge = sizeWaiters
+        .filter(
+          (waiter) =>
+            waiter.session === SESSIONS[1] &&
+            resolveRequestSize(waiter.request) === "large" &&
+            (!aLarge || waiter.seq > aLarge.seq),
+        )
+        .sort((a, b) => a.seq - b.seq)[0];
+      const aSmall = sizeWaiters
+        .filter((waiter) => waiter.session === SESSIONS[0] && resolveRequestSize(waiter.request) === "small")
+        .sort((a, b) => a.seq - b.seq)[0];
+      if (exclusiveCountOfSize("small") < 2) {
+        out.push(choice<FleetAction>({
+          op: "Pick", session: SESSIONS[0], repoIdxs: [0], commitIdxs: [0], mode: "exclusive", estCores: 1, estRamMb: 512, size: "small", newClaimKey: true,
+        }, 45));
+      } else if (exclusiveCountOfSize("large") < 2) {
+        out.push(choice<FleetAction>({
+          op: "Pick", session: SESSIONS[1], repoIdxs: [0], commitIdxs: [0], mode: "exclusive", estCores: 6, estRamMb: 2048, size: "large", newClaimKey: true,
+        }, 45));
+      } else if (!aLarge) {
+        out.push(choice<FleetAction>({
+          op: "QueuePick", session: SESSIONS[0], isLong: false, waitMs: 600_000, size: "large",
+        }, 70));
+      } else if (!bLarge) {
+        out.push(choice<FleetAction>({
+          op: "QueuePick", session: SESSIONS[1], isLong: false, waitMs: 600_000, size: "large",
+        }, 70));
+      } else if (!aSmall) {
+        out.push(choice<FleetAction>({
+          op: "QueuePick", session: SESSIONS[0], isLong: false, waitMs: 600_000, size: "small",
+        }, 70));
+      } else {
+        const victim = activeTasks.find(
+          (task) => task.mode === "exclusive" && boxSizeOfKey(task.box_key) === "small",
+        );
+        if (victim) out.push(choice<FleetAction>({ op: "Release", taskId: victim.id, status: "done" }, 50));
       }
     }
 
@@ -4022,6 +4744,10 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     const runWeight = freshWorkers.length > 0 ? 8 : 2;
     out.push(choice<FleetAction>({ op: "Run", command: "sleep 300", waitMs: 0, session: ses }, runWeight));
     out.push(choice<FleetAction>({ op: "Run", command: "true", waitMs: 200, session: ses }, Math.max(1, runWeight - 2)));
+    out.push(choice<FleetAction>(
+      { op: "Run", command: "true", waitMs: 200, session: ses, size: "large" },
+      sizeBug ? 6 : 1,
+    ));
     for (const sh of runningShells.filter((s) => !s.phantom).slice(0, 3)) {
       out.push(choice<FleetAction>({ op: "SimShellOutput", shellId: sh.id, bytes: 8 }, 3));
       out.push(choice<FleetAction>({ op: "SimShellFinish", shellId: sh.id, exitCode: 0 }, 6));
@@ -4142,6 +4868,14 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     // 6b. Poller health: an isolated poll:true broker must admit a stall (and a
     // stop) and clear it after a settled poll; an isolated broker must evict a
     // Tier A probe stuck past 45s instead of joining it forever.
+    // Per-size fair FIFO: one isolated probe proves a small grant never demotes
+    // a session's earlier large waiter behind another session's later one.
+    if (!app.perSizeFairnessProbeDone) {
+      out.push(choice<FleetAction>(
+        { op: "CheckPerSizeQueueFairness" },
+        app.bug === "cross-size-queue-unfair" ? 40 : 2,
+      ));
+    }
     if (app.pollerHealthChecks < 2) {
       out.push(choice<FleetAction>(
         { op: "CheckPollerHealth" },
@@ -4229,6 +4963,9 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     assert(s.reservedCapacityViolations.length === 0, `reserved-capacity-protected:${s.reservedCapacityViolations[0] ?? ""}`);
     assert(s.waitQueueViolations.length === 0, `wait-queue-fairness:${s.waitQueueViolations[0] ?? ""}`);
     assert(s.ownerViewViolations.length === 0, `owner-view-matches-db:${s.ownerViewViolations[0] ?? ""}`);
+    assert(s.largeOnSmallViolations.length === 0, `large-never-on-small:${s.largeOnSmallViolations[0] ?? ""}`);
+    assert(s.smallBlocksLargeViolations.length === 0, `small-never-blocks-waiting-large:${s.smallBlocksLargeViolations[0] ?? ""}`);
+    assert(s.perSizeQueueViolations.length === 0, `per-size-queue-fairness:${s.perSizeQueueViolations[0] ?? ""}`);
     assert(s.pollerHealthViolations.length === 0, `poller-health-honest:${s.pollerHealthViolations[0] ?? ""}`);
     assert(s.stuckProbeViolations.length === 0, `stuck-probe-evicted:${s.stuckProbeViolations[0] ?? ""}`);
     assert(s.claimKeyViolations.length === 0, `claim-key-live-and-matching:${s.claimKeyViolations[0] ?? ""}`);
