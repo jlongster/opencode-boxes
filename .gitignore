@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+mbt/node_modules/
+
+# Local SQLite state & logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tar.gz
+.tear/
+
+# Scratch / OS / local plans
+PLAN.md
+.DS_Store
+*.tmp

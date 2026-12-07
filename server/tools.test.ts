@@ -1,0 +1,757 @@
+/**
+ * Contract tests for the OpenCode plugin surface: the plain `boxes` RPC definition, its handlers, and the
+ * ten `boxes.*` Code Mode tools. A fake `FleetBroker` keeps these fast and independent of SQLite.
+ */
+import { describe, expect, test } from "bun:test"
+import plugin, {
+  createRpcHandlers,
+  createToolDefinitions,
+  parseShellEvent,
+  parseWorkdirBoxKey,
+  registerBoxesTools,
+  registerShellCommandHook,
+} from "../server.ts"
+import { BoxesRpc } from "./rpc.ts"
+
+const GIB = 1024 * 1024 * 1024
+
+const WORKER_BOX = {
+  id: 2,
+  key: "mac",
+  name: "mac",
+  is_master: 0,
+  machine_uid: "uid-mac",
+  transport: "paired",
+  address: "machine-mac",
+  role: "worker",
+  state: "active",
+  os: "darwin",
+  arch: "arm64",
+  cores: 12,
+  ram_bytes: 32 * GIB,
+  disk_bytes: 512 * GIB,
+  max_slots: 2,
+  load_ceiling: 12,
+  tags: ["darwin", "fast"],
+  scan_roots: ["~/projects"],
+  boot_id: "boot-1",
+  worker_version: "0.2.0",
+  connection_type: "paired",
+  connection_path: null,
+  connection_rtt_ms: 12,
+  last_seen_ms: 1_000,
+  last_repo_scan_ms: 900,
+  last_error: null,
+  notes: null,
+  needs_clean: 0,
+  dirty_reason: null,
+  created_at_ms: 1,
+  updated_at_ms: 1_000,
+}
+
+const TASK = {
+  id: "task-1",
+  claim_key: "claim-1",
+  box_id: 2,
+  box_key: "mac",
+  title: "refactor",
+  kind: "agent",
+  owner_session: "ses_owner",
+  owner_agent: "build",
+  shell_id: "shell-1",
+  mode: "exclusive",
+  est_ram_bytes: 2 * GIB,
+  est_cores: 2,
+  status: "running",
+  fence: 1,
+  created_at_ms: 1_000,
+  heartbeat_at_ms: 2_000,
+  lease_expires_at_ms: 602_000,
+  ended_at_ms: null,
+  error: null,
+  last_output_size: 0,
+  last_progress_at_ms: 2_000,
+  hung_since_ms: null,
+  hung_reason: null,
+  repos: [
+    {
+      task_id: "task-1",
+      repo_slug: "anomalyco/opencode",
+      checkout_path: "/work/opencode",
+      target_commit: "abcdef123",
+      target_branch: "dev",
+      mode: "exclusive",
+      active_lock: 1,
+    },
+  ],
+}
+
+const SNAPSHOT = {
+  generated_at_ms: 3_000,
+  server_hostname: "master",
+  db_path: "/tmp/fake.db",
+  polling: false,
+  last_poll_at_ms: 2_900,
+  interval_ms: 15_000,
+  boxes: [
+    {
+      id: 1,
+      key: "local",
+      name: "master",
+      is_master: true,
+      transport: "local",
+      role: "master",
+      state: "active",
+      status: "online",
+      os: "linux",
+      arch: "x64",
+      cores: 16,
+      ram_bytes: 64 * GIB,
+      max_slots: 4,
+      tags: [],
+      worker_version: null,
+      connection: null,
+      last_seen_ms: 3_000,
+      last_repo_scan_ms: null,
+      last_error: null,
+      needs_clean: false,
+      dirty_reason: null,
+      latest: null,
+      history: [],
+      active_tasks: [],
+      checkouts: [],
+    },
+    {
+      id: 2,
+      key: "mac",
+      name: "mac",
+      is_master: false,
+      transport: "paired",
+      role: "worker",
+      state: "active",
+      status: "online",
+      os: "darwin",
+      arch: "arm64",
+      cores: 12,
+      ram_bytes: 32 * GIB,
+      max_slots: 2,
+      tags: ["darwin"],
+      worker_version: "0.2.0",
+      connection: { type: "paired", path: null, rtt_ms: 12 },
+      last_seen_ms: 3_000,
+      last_repo_scan_ms: 2_000,
+      last_error: null,
+      needs_clean: false,
+      dirty_reason: null,
+      latest: {
+        box_id: 2,
+        at_ms: 3_000,
+        load1: 2.5,
+        load5: 2,
+        load15: 1.5,
+        cpu_pct: 21,
+        mem_used: 8 * GIB,
+        mem_avail: 20 * GIB,
+        mem_total: 32 * GIB,
+        pressure: "normal",
+        psi_some: 0,
+        psi_full: 0,
+        disk_free: 200 * GIB,
+        disk_total: 512 * GIB,
+        ext_claims: 0,
+      },
+      history: [],
+      active_tasks: [TASK],
+      checkouts: [
+        {
+          box_id: 2,
+          path: "/work/opencode",
+          common_git_dir: "/work/opencode/.git",
+          repo_slug: "anomalyco/opencode",
+          remote_url: "https://github.com/anomalyco/opencode",
+          branch: "dev",
+          head_sha: "abcdef123",
+          dirty: 1,
+          dirty_count: 2,
+          is_worktree: 0,
+          owner_session: null,
+          checked_at_ms: 2_000,
+        },
+        {
+          box_id: 2,
+          path: "/work/other",
+          common_git_dir: "/work/other/.git",
+          repo_slug: "anomalyco/other",
+          remote_url: "https://github.com/anomalyco/other",
+          branch: "main",
+          head_sha: "1234567",
+          dirty: 0,
+          dirty_count: 0,
+          is_worktree: 0,
+          owner_session: null,
+          checked_at_ms: 2_000,
+        },
+      ],
+    },
+  ],
+}
+
+function createFakeBroker() {
+  const calls = {
+    start: 0,
+    stop: 0,
+    snapshotLimits: [] as any[],
+    register: [] as any[],
+    remove: [] as string[],
+    pick: [] as any[],
+    run: [] as any[],
+    refresh: [] as any[],
+    refreshRepos: [] as any[],
+    clean: [] as any[],
+    release: [] as any[],
+    setState: [] as any[],
+    shellEvents: [] as any[],
+    listCheckouts: [] as any[],
+    changeListeners: [] as Array<() => void>,
+  }
+  const checkouts = [
+    { ...SNAPSHOT.boxes[1].checkouts[0], box_key: "mac", box_name: "mac" },
+    { ...SNAPSHOT.boxes[1].checkouts[1], box_key: "mac", box_name: "mac" },
+  ]
+  const broker = {
+    db: {
+      listCheckouts: (filter: any = {}) => {
+        calls.listCheckouts.push(filter)
+        return checkouts.filter(
+          (row) =>
+            (filter.boxKey === undefined || row.box_key === filter.boxKey) &&
+            (filter.repo === undefined || row.repo_slug === filter.repo),
+        )
+      },
+    } as any,
+    transport: {} as any,
+    dbPath: "/tmp/fake.db",
+    start: () => {
+      calls.start += 1
+    },
+    stop: () => {
+      calls.stop += 1
+    },
+    onChange: (listener: () => void) => {
+      calls.changeListeners.push(listener)
+      return () => {
+        const index = calls.changeListeners.indexOf(listener)
+        if (index >= 0) calls.changeListeners.splice(index, 1)
+      }
+    },
+    refresh: async (opts: any) => {
+      calls.refresh.push(opts)
+      return { probed: 3, errors: 1 }
+    },
+    refreshRepos: async (boxKey: string, targetPath?: string) => {
+      calls.refreshRepos.push({ boxKey, targetPath })
+      return 4
+    },
+    clean: async (request: any) => {
+      calls.clean.push(request)
+      return { dry_run: request?.dry_run !== false, total_removed: 0, total_bytes_reclaimed: 0, boxes: [] }
+    },
+    pick: (request: any) => {
+      calls.pick.push(request)
+      return {
+        ok: true,
+        reason: "best coverage",
+        selected: {
+          box_id: 2,
+          box_key: "mac",
+          box_name: "mac",
+          transport: "paired",
+          admissible: true,
+          admission_reasons: [],
+          active_excl_tasks: 1,
+          active_ro_tasks: 0,
+          coverage: [1, 0, 0, 0],
+          repo_matches: [
+            {
+              repo: "anomalyco/opencode",
+              score: 4,
+              tier: "exact_clean",
+              checkout_path: "/work/opencode",
+              common_git_dir: "/work/opencode/.git",
+              head_sha: "abcdef123",
+              branch: "dev",
+              dirty: false,
+              conflicted: false,
+              needs_worktree: false,
+            },
+          ],
+          load_eff_per_core: 0.1,
+          cpu_pct: 21,
+          mem_avail_eff_bytes: 20 * GIB,
+          disk_free_bytes: 200 * GIB,
+          sort_key: [],
+          summary: "mac: exact clean",
+        },
+        task: TASK,
+        ranked: [
+          {
+            box_id: 2,
+            box_key: "mac",
+            box_name: "mac",
+            transport: "paired",
+            admissible: true,
+            admission_reasons: [],
+            active_excl_tasks: 1,
+            active_ro_tasks: 0,
+            coverage: [1, 0, 0, 0],
+            load_eff_per_core: 0.1,
+            cpu_pct: 21,
+            mem_avail_eff_bytes: 20 * GIB,
+            disk_free_bytes: 200 * GIB,
+            sort_key: [],
+            summary: "mac: exact clean",
+          },
+        ],
+        excluded: [{ box_key: "local", reason: "master" }],
+      }
+    },
+    run: async (request: any) => {
+      calls.run.push(request)
+      return {
+        ok: true,
+        box: "mac",
+        task_id: "task-1",
+        shell_id: "shell-1",
+        workdir: "/work/opencode",
+        status: "done",
+        exited: true,
+        exit_code: 0,
+        output_tail: "hello",
+        lease_released: true,
+        selected: null,
+        reason: "picked mac",
+      }
+    },
+    register: (input: any) => {
+      calls.register.push(input)
+      return { ...WORKER_BOX, ...input }
+    },
+    remove: (key: string) => {
+      calls.remove.push(key)
+      return true
+    },
+    setState: (key: string, state: string) => {
+      calls.setState.push({ key, state })
+      return state === "retired" ? null : { ...WORKER_BOX, state }
+    },
+    release: (taskId: string, opts: any) => {
+      calls.release.push({ taskId, opts })
+      return { ...TASK, status: opts?.status ?? "done" }
+    },
+    handleShellEvent: (type: string, info: any) => {
+      calls.shellEvents.push({ type, info })
+    },
+    getSnapshot: (historyLimit?: number) => {
+      calls.snapshotLimits.push(historyLimit)
+      return SNAPSHOT
+    },
+    importBoxesFile: () => 0,
+  }
+  return { broker: broker as any, calls }
+}
+
+const EXPECTED_TOOLS = [
+  "list",
+  "register",
+  "pick",
+  "run",
+  "release",
+  "repos",
+  "drain",
+  "refresh",
+  "clean",
+]
+const EXPECTED_METHODS = [
+  "snapshot",
+  "register",
+  "remove",
+  "pick",
+  "run",
+  "release",
+  "drain",
+  "repos",
+  "refresh",
+  "clean",
+]
+
+describe("plugin entrypoint", () => {
+  test("exports the expected id and setup", () => {
+    expect(plugin.id).toBe("opencode-machines-plugin")
+    expect(typeof plugin.setup).toBe("function")
+  })
+})
+
+describe("BoxesRpc definition", () => {
+  test("declares the boxes id, ten methods, and the changed event", () => {
+    expect(BoxesRpc.id).toBe("boxes")
+    expect(Object.keys(BoxesRpc.methods).sort()).toEqual([...EXPECTED_METHODS].sort())
+    expect(Object.keys(BoxesRpc.methods)).toHaveLength(10)
+    expect("heartbeat" in BoxesRpc.methods).toBe(false)
+    for (const name of EXPECTED_METHODS) {
+      const method = (BoxesRpc.methods as any)[name]
+      expect(method.input.type).toBe("object")
+      expect(method.output).toEqual({ type: "object" })
+    }
+    const schema = BoxesRpc.events.changed.schema
+    expect(schema.required).toEqual(["at_ms", "boxes", "active_tasks"])
+    expect(schema.additionalProperties).toBe(false)
+  })
+
+  test("rejects unknown input keys and carries the expected enums", () => {
+    const registerInput = BoxesRpc.methods.register.input
+    expect(registerInput.required).toEqual(["key", "transport"])
+    expect(registerInput.properties.transport.enum).toEqual(["paired", "ssh", "local"])
+    expect(registerInput.additionalProperties).toBe(false)
+
+    const drainInput = BoxesRpc.methods.drain.input
+    expect(drainInput.properties.state.enum).toEqual(["active", "draining", "disabled", "retired"])
+
+    const releaseInput = BoxesRpc.methods.release.input
+    expect(releaseInput.properties.status.enum).toEqual(["done", "failed", "cancelled"])
+
+    const pickInput = BoxesRpc.methods.pick.input
+    expect(pickInput.properties.repos.items.required).toEqual(["repo"])
+
+    const runInput = BoxesRpc.methods.run.input
+    expect(runInput.required).toEqual(["command"])
+    expect(runInput.properties.command.type).toBe("string")
+    expect(runInput.additionalProperties).toBe(false)
+  })
+})
+
+describe("parseShellEvent", () => {
+  test("reads the shell's file and metadata.sessionID for created and deleted events", () => {
+    const created = parseShellEvent({
+      type: "shell.created",
+      properties: {
+        info: {
+          id: "sh_1",
+          cwd: "worker-5:~/projects",
+          file: "worker-5:/home/exedev/.cache/opencode/shell/sh_1.out",
+          metadata: { sessionID: "ses_child" },
+        },
+      },
+    })
+    expect(created).toEqual({
+      type: "created",
+      info: {
+        id: "sh_1",
+        cwd: "worker-5:~/projects",
+        file: "worker-5:/home/exedev/.cache/opencode/shell/sh_1.out",
+        sessionID: "ses_child",
+      },
+    })
+
+    // snake_case metadata and detail fallbacks are accepted too.
+    const fallback = parseShellEvent({
+      type: "shell.created",
+      properties: {
+        info: {
+          shell_id: "sh_2",
+          file: "worker-6:/home/exedev/.cache/opencode/shell/sh_2.out",
+          metadata: { session_id: "ses_grand" },
+        },
+      },
+    })
+    expect(fallback?.info.id).toBe("sh_2")
+    expect(fallback?.info.sessionID).toBe("ses_grand")
+    expect(fallback?.info.file).toBe("worker-6:/home/exedev/.cache/opencode/shell/sh_2.out")
+  })
+
+  test("maps shell.exited exit codes and shell.deleted with status", () => {
+    const exited = parseShellEvent({
+      type: "shell.exited",
+      properties: { info: { id: "sh_1", exit: 3, status: "exited" } },
+    })
+    expect(exited).toEqual({ type: "exited", info: { id: "sh_1", exitCode: 3, status: "exited" } })
+
+    const deleted = parseShellEvent({
+      type: "shell.deleted",
+      properties: { info: { id: "sh_1", status: "killed" } },
+    })
+    expect(deleted).toEqual({ type: "deleted", info: { id: "sh_1", exitCode: null, status: "killed" } })
+
+    expect(parseShellEvent({ type: "shell.restarted" })).toBeNull()
+    expect(parseShellEvent(null)).toBeNull()
+  })
+})
+
+describe("RPC handlers", () => {
+  test("has a handler for every declared method", () => {
+    const { broker } = createFakeBroker()
+    const handlers = createRpcHandlers(broker)
+    expect(Object.keys(handlers).sort()).toEqual([...EXPECTED_METHODS].sort())
+    for (const name of EXPECTED_METHODS) expect(typeof (handlers as any)[name]).toBe("function")
+  })
+
+  test("dispatches to the broker, converting ram_mb and mapping snake_case", async () => {
+    const { broker, calls } = createFakeBroker()
+    const handlers = createRpcHandlers(broker)
+
+    const snapshot = await handlers.snapshot({ history_limit: 5 })
+    expect(calls.snapshotLimits).toEqual([5])
+    expect((snapshot as any).boxes.length).toBe(2)
+
+    await handlers.register({ key: "mac", transport: "paired", ram_mb: 2048, tags: ["darwin"] })
+    expect(calls.register).toHaveLength(1)
+    expect(calls.register[0].key).toBe("mac")
+    expect(calls.register[0].transport).toBe("paired")
+    expect(calls.register[0].ram_bytes).toBe(2048 * 1024 * 1024)
+    expect(calls.register[0].tags).toEqual(["darwin"])
+
+    expect(await handlers.remove({ key: "mac" })).toEqual({ removed: true })
+    expect(calls.remove).toEqual(["mac"])
+
+    const pick = await handlers.pick({ title: "t", repos: [{ repo: "anomalyco/opencode" }], dry_run: true, grace_sec: 60 })
+    expect((pick as any).ok).toBe(true)
+    expect(calls.pick[0].repos).toEqual([{ repo: "anomalyco/opencode" }])
+    expect(calls.pick[0].dry_run).toBe(true)
+    expect(calls.pick[0].grace_sec).toBe(60)
+    expect(calls.pick[0].ttl_sec).toBeUndefined()
+
+    const ran = await handlers.run({ command: "echo hi", title: "smoke", wait_ms: 0 })
+    expect((ran as any).ok).toBe(true)
+    expect(calls.run[0].command).toBe("echo hi")
+    expect(calls.run[0].title).toBe("smoke")
+    expect(calls.run[0].wait_ms).toBe(0)
+
+    await handlers.release({ task_id: "task-1", status: "failed", error: "boom" })
+    expect(calls.release[0]).toEqual({ taskId: "task-1", opts: { status: "failed", error: "boom" } })
+
+    const drained = await handlers.drain({ key: "mac", state: "draining" })
+    expect((drained as any).ok).toBe(true)
+    expect(calls.setState).toEqual([{ key: "mac", state: "draining" }])
+
+    const missing = await handlers.drain({ key: "gone", state: "retired" })
+    expect((missing as any).ok).toBe(false)
+
+    const repos = await handlers.repos({ repo: "anomalyco/opencode" })
+    expect(calls.listCheckouts.at(-1)).toEqual({ repo: "anomalyco/opencode" })
+    expect((repos as any).boxes).toBe(1)
+    expect((repos as any).repos).toHaveLength(1)
+    expect((repos as any).repos[0].repo).toBe("anomalyco/opencode")
+
+    const refreshed = await handlers.refresh({ box: "mac", repos: true, target_path: "/work" })
+    expect(refreshed).toEqual({ probed: 3, errors: 1 })
+    expect(calls.refresh[0]).toEqual({ boxKey: "mac", repos: true, targetPath: "/work" })
+
+    const cleaned = await handlers.clean({ box: "mac", repo: "anomalyco/opencode", dry_run: true })
+    expect((cleaned as any).dry_run).toBe(true)
+    expect(calls.clean[0]).toEqual({ box: "mac", repo: "anomalyco/opencode", dry_run: true })
+  })
+})
+
+describe("Code Mode tools", () => {
+  test("defines all nine tools under the boxes namespace with codemode and JSON schemas", () => {
+    const { broker } = createFakeBroker()
+    const definitions = createToolDefinitions(broker)
+    expect(definitions.map((definition) => definition.name)).toEqual(EXPECTED_TOOLS)
+    for (const definition of definitions) {
+      expect(definition.options).toEqual({ namespace: "boxes", codemode: true })
+      expect(definition.description.length).toBeGreaterThan(20)
+      expect(definition.input.type).toBe("object")
+      expect(definition.input.additionalProperties).toBe(false)
+      expect(definition.output).toEqual({ type: "object" })
+      expect(typeof definition.execute).toBe("function")
+    }
+
+    // Tool inputs are the RPC schemas themselves, not copies that can drift.
+    const definitionsByName = new Map(definitions.map((definition) => [definition.name, definition]))
+    for (const method of ["register", "pick", "run", "release", "repos", "drain", "refresh", "clean"]) {
+      expect(definitionsByName.get(method)?.input).toBe((BoxesRpc.methods as any)[method].input)
+    }
+    expect(definitionsByName.has("heartbeat")).toBe(false)
+    expect(definitionsByName.get("pick")?.description.toLowerCase()).toContain("no heartbeat")
+    expect(definitionsByName.get("list")?.description.toLowerCase()).toContain("no heartbeats")
+  })
+
+  test("pick accepts grace_sec and no longer accepts ttl_sec", () => {
+    const pickInput = BoxesRpc.methods.pick.input
+    expect(pickInput.properties.grace_sec.type).toBe("number")
+    expect((pickInput.properties as any).ttl_sec).toBeUndefined()
+    expect(pickInput.additionalProperties).toBe(false)
+  })
+
+  test("registers the namespace and every tool on a tools registry", () => {
+    const { broker } = createFakeBroker()
+    const namespaces: any[] = []
+    const added: any[] = []
+    const tools = {
+      namespace: (input: any) => namespaces.push(input),
+      add: (definition: any) => added.push(definition),
+    }
+    registerBoxesTools(tools, broker)
+    expect(namespaces).toHaveLength(1)
+    expect(namespaces[0].name).toBe("boxes")
+    expect(namespaces[0].description).toContain("master")
+    expect(added.map((definition) => definition.name)).toEqual(EXPECTED_TOOLS)
+  })
+
+  test("list returns compact live state and both output and content", async () => {
+    const { broker, calls } = createFakeBroker()
+    const list = createToolDefinitions(broker).find((definition) => definition.name === "list")!
+    const result = await (list.execute as any)({ history_limit: 3 }, {})
+    expect(calls.snapshotLimits).toEqual([3])
+    expect(result.output.boxes).toHaveLength(2)
+    const worker = result.output.boxes.find((box: any) => box.key === "mac")
+    expect(worker.is_master).toBe(false)
+    expect(worker.ram_free_bytes).toBe(20 * GIB)
+    expect(worker.active_tasks).toBe(1)
+    expect(worker.repo_count).toBe(2)
+    expect(worker.load1).toBe(2.5)
+    expect(worker.hung_tasks).toBe(0)
+    expect(worker.needs_clean).toBe(false)
+    expect(worker.dirty_reason).toBe(null)
+    expect(worker.tasks[0].id).toBe("task-1")
+    expect(worker.tasks[0].hung).toBe(false)
+    const master = result.output.boxes.find((box: any) => box.key === "local")
+    expect(master.is_master).toBe(true)
+    expect(result.content).toBe(JSON.stringify(result.output))
+  })
+
+  test("register converts ram_mb to ram_bytes", async () => {
+    const { broker, calls } = createFakeBroker()
+    const register = createToolDefinitions(broker).find((definition) => definition.name === "register")!
+    const result = await (register.execute as any)(
+      { key: "gpu", transport: "ssh", address: "box.example.ts.net", ram_mb: 4096, cores: 8, tags: ["linux"] },
+      {},
+    )
+    expect(calls.register).toHaveLength(1)
+    expect(calls.register[0].ram_bytes).toBe(4096 * 1024 * 1024)
+    expect(calls.register[0].address).toBe("box.example.ts.net")
+    expect(calls.register[0].tags).toEqual(["linux"])
+    expect(result.output.ok).toBe(true)
+    expect(result.content).toBe(JSON.stringify(result.output))
+  })
+
+  test("pick forwards the caller session and agent", async () => {
+    const { broker, calls } = createFakeBroker()
+    const pick = createToolDefinitions(broker).find((definition) => definition.name === "pick")!
+    const result = await (pick.execute as any)(
+      { title: "port feature", repos: [{ repo: "anomalyco/opencode", commit: "abcdef1", mode: "exclusive" }] },
+      { sessionID: "ses_abc", agent: "build" },
+    )
+    expect(calls.pick[0].caller_session).toBe("ses_abc")
+    expect(calls.pick[0].caller_agent).toBe("build")
+    expect(calls.pick[0].repos[0].commit).toBe("abcdef1")
+    expect(result.output.ok).toBe(true)
+    expect(result.output.selected.box_key).toBe("mac")
+    expect(result.output.task.id).toBe("task-1")
+    expect(result.content).toBe(JSON.stringify(result.output))
+  })
+
+  test("run forwards the command, caller context and optional knobs", async () => {
+    const { broker, calls } = createFakeBroker()
+    const run = createToolDefinitions(broker).find((definition) => definition.name === "run")!
+    const result = await (run.execute as any)(
+      { command: "bun test", workdir: "/work/opencode", wait_ms: 250, grace_sec: 60, mode: "readonly" },
+      { sessionID: "ses_run", agent: "build" },
+    )
+    expect(calls.run).toHaveLength(1)
+    expect(calls.run[0].command).toBe("bun test")
+    expect(calls.run[0].workdir).toBe("/work/opencode")
+    expect(calls.run[0].wait_ms).toBe(250)
+    expect(calls.run[0].grace_sec).toBe(60)
+    expect(calls.run[0].mode).toBe("readonly")
+    expect(calls.run[0].caller_session).toBe("ses_run")
+    expect(calls.run[0].caller_agent).toBe("build")
+    expect(result.output.ok).toBe(true)
+    expect(result.output.exit_code).toBe(0)
+    expect(result.output.output_tail).toBe("hello")
+    expect(result.content).toBe(JSON.stringify(result.output))
+  })
+
+  test("release refreshes repos on the released box", async () => {
+    const { broker, calls } = createFakeBroker()
+    const release = createToolDefinitions(broker).find((definition) => definition.name === "release")!
+    const result = await (release.execute as any)({ task_id: "task-1", status: "done" }, {})
+    expect(calls.release[0]).toEqual({ taskId: "task-1", opts: { status: "done" } })
+    expect(calls.refreshRepos).toEqual([{ boxKey: "mac", targetPath: undefined }])
+    expect(result.output.ok).toBe(true)
+    expect(result.content).toBe(JSON.stringify(result.output))
+  })
+
+  test("repos, drain, and refresh dispatch correctly", async () => {
+    const { broker, calls } = createFakeBroker()
+    const definitions = createToolDefinitions(broker)
+    const byName = (name: string) => definitions.find((definition) => definition.name === name)!
+
+    const repos = await (byName("repos").execute as any)({ box: "mac", repo: "anomalyco/other" }, {})
+    expect(calls.listCheckouts.at(-1)).toEqual({ boxKey: "mac", repo: "anomalyco/other" })
+    expect(repos.output.boxes).toBe(1)
+    expect(repos.output.repos.map((repo: any) => repo.repo)).toEqual(["anomalyco/other"])
+    expect(repos.output.repos[0].dirty).toBe(false)
+
+    const drain = await (byName("drain").execute as any)({ key: "mac", state: "disabled" }, {})
+    expect(calls.setState[0]).toEqual({ key: "mac", state: "disabled" })
+    expect(drain.output.ok).toBe(true)
+
+    const refresh = await (byName("refresh").execute as any)({ box: "mac", repos: true, target_path: "/work/repo" }, {})
+    expect(calls.refresh[0]).toEqual({ boxKey: "mac", repos: true, targetPath: "/work/repo" })
+    expect(refresh.output).toEqual({ probed: 3, errors: 1 })
+    expect(refresh.content).toBe(JSON.stringify(refresh.output))
+
+    const cleaned = await (byName("clean").execute as any)({ repo: "anomalyco/opencode", dry_run: false }, {})
+    expect(calls.clean[0]).toEqual({ repo: "anomalyco/opencode", dry_run: false })
+    expect(cleaned.output.dry_run).toBe(false)
+    expect(cleaned.content).toBe(JSON.stringify(cleaned.output))
+  })
+})
+
+describe("execute.before hook", () => {
+  test("parses machine prefixes and ignores local and Windows drive paths", () => {
+    expect(parseWorkdirBoxKey("worker-1:~/projects")).toBe("worker-1")
+    expect(parseWorkdirBoxKey("mac:/Users/me")).toBe("mac")
+    expect(parseWorkdirBoxKey("local:/work")).toBeUndefined()
+    expect(parseWorkdirBoxKey("C:\\work")).toBeUndefined()
+    expect(parseWorkdirBoxKey("/work/only")).toBeUndefined()
+  })
+
+  test("scopes shell commands for a machine workdir and leaves everything else alone", async () => {
+    const { broker } = createFakeBroker()
+    const wrapped: Array<{ boxKey: string; sessionId: string | undefined; command: string }> = []
+    ;(broker as any).wrapShellCommandForSession = async (boxKey: string, sessionId: string | undefined, command: string) => {
+      wrapped.push({ boxKey, sessionId, command })
+      return "wrapped(" + command + ")"
+    }
+
+    const handlers: Record<string, (event: any, context?: any) => Promise<void>> = {}
+    const ctx = {
+      tool: {
+        hook: (name: string, handler: any) => {
+          handlers[name] = handler
+          return () => {}
+        },
+      },
+      sessionID: "ses_ctx",
+    }
+
+    const dispose = registerShellCommandHook(ctx, broker)
+    expect(typeof dispose).toBe("function")
+    const before = handlers["execute.before"]!
+
+    const event = { tool: "shell", input: { workdir: "worker-1:~/projects", command: "echo hi" } }
+    await before(event, { sessionID: "ses_owner" })
+    expect(wrapped).toEqual([{ boxKey: "worker-1", sessionId: "ses_owner", command: "echo hi" }])
+    expect(event.input.command).toBe("wrapped(echo hi)")
+
+    // Local workdirs, other tools and malformed inputs never reach the broker.
+    await before({ tool: "shell", input: { workdir: "local:/work", command: "echo local" } }, {})
+    await before({ tool: "read", input: { workdir: "worker-1:~/projects", command: "echo read" } }, {})
+    await before({ tool: "shell", input: { workdir: "worker-1:~/projects" } }, {})
+    expect(wrapped).toHaveLength(1)
+
+    // No hook API on older hosts: registration degrades to null, not a crash.
+    expect(registerShellCommandHook({}, broker)).toBeNull()
+  })
+})

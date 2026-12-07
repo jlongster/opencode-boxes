@@ -1,0 +1,767 @@
+/**
+ * OpenCode V2 server plugin entrypoint for the boxes fleet.
+ *
+ * Hard rule: no runtime imports of `@opencode/plugin` or `effect`. The published OpenCode binary does not
+ * provide them to external local plugins, so this file uses only Node/Bun built-ins, relative imports, and
+ * plain JSON Schemas. `ctx.rpc.register` accepts the plain `{ id, methods, events }` object from `rpc.ts`.
+ *
+ * Everything stateful lives behind `FleetBroker` (server/poller.ts): this file wires the RPC, the `shell.*`
+ * event subscriber, and nine compact `boxes.*` Code Mode tools onto it. Leases have no heartbeat: a shell's
+ * lifetime is the lease.
+ */
+import type { FleetBroker, ShellEventInfo } from "./server/poller.ts"
+import type {
+  BoxRow,
+  BoxState,
+  CleanRequest,
+  PickRequest,
+  PluginOptions,
+  RegisterBoxInput,
+  RunRequest,
+  RunResult,
+  TaskRow,
+} from "./server/types.ts"
+import { BoxesRpc } from "./server/rpc.ts"
+
+const NAMESPACE = "boxes"
+const NAMESPACE_DESCRIPTION =
+  "Track registered worker boxes, live load, active task leases, and checked-out git repos/commits. " +
+  "Never assigns tasks to the master box."
+const CHANGE_DEBOUNCE_MS = 250
+
+export type { FleetBroker }
+
+/** The nine `boxes.*` Code Mode tool definitions, bound to one broker. */
+export function createToolDefinitions(broker: FleetBroker) {
+  return [
+    {
+      name: "list",
+      description:
+        "One owner view of every box: live status, connection, load, free RAM, needs_clean, active claims " +
+        "(owner session and title, kind, idleness, hung) and the fair waiting queue. " +
+        "Leases have no heartbeats: one lasts while the owner's or a subagent's shells, or OPENCODE_TASK_ID processes, run.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: {
+        type: "object",
+        properties: {
+          history_limit: { type: "number", description: "Load samples to include per box (default 240, 0 for none)." },
+        },
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+      execute: async (input: any) => {
+        const result = await listBoxes(broker, input?.history_limit)
+        return { output: result, content: JSON.stringify(result) }
+      },
+    },
+
+    {
+      name: "register",
+      description:
+        "Manually register or update a worker box (paired or ssh), with tags, slots, scan roots, and its capacity.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: BoxesRpc.methods.register.input,
+      output: { type: "object" },
+      execute: async (input: any) => {
+        const box = broker.register(toRegisterInput(input))
+        const result = { ok: true, box: compactBoxRow(box) }
+        return { output: result, content: JSON.stringify(result) }
+      },
+    },
+
+    {
+      name: "pick",
+      description:
+        "Atomically pick and claim the fastest non-master worker box for the given repos; never selects the master. " +
+        "No heartbeat is needed: the lease is held automatically while the owner's or a subagent's shells, or " +
+        "OPENCODE_TASK_ID processes, run, and released after a 15-minute grace (boxes.run releases immediately). " +
+        "Long work (kind hunt/long/campaign/fuzz/soak/benchmark, long: true, or est_duration_min >= 15) leaves the " +
+        "reserved free workers for short work. Pass queue: true (or queue_wait_ms, alias wait_ms) to wait in the " +
+        "fair queue instead of failing when no box is free. Use dry_run to inspect the ranking without claiming.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: BoxesRpc.methods.pick.input,
+      output: { type: "object" },
+      execute: async (input: any, context: any) => {
+        const request: any = toPickRequest(input)
+        if (request.queue_wait_ms === undefined && typeof input?.wait_ms === "number") {
+          request.queue_wait_ms = input.wait_ms
+        }
+        request.caller_session = context?.sessionID ?? request.caller_session
+        request.caller_agent = context?.agent ?? request.caller_agent
+        const queued = request.queue === true || (request.queue_wait_ms ?? 0) > 0
+        const picked =
+          queued && typeof broker.pickOrWait === "function" ? await broker.pickOrWait(request) : broker.pick(request)
+        const result = compactPickResult(picked)
+        return { output: result, content: JSON.stringify(result) }
+      },
+    },
+
+    {
+      name: "run",
+      description:
+        "Pick a worker box, start a shell command there, and briefly wait for short commands. " +
+        "Returns exit code and an output tail when it finishes, or the running shell id and task id. " +
+        "wait_ms is the command-exit wait; queue / queue_wait_ms wait in the fair queue for a box, and " +
+        "long / est_duration_min mark long work that leaves reserved capacity for short work.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: BoxesRpc.methods.run.input,
+      output: { type: "object" },
+      execute: async (input: any, context: any) => {
+        const request = toRunRequest(input)
+        request.caller_session = context?.sessionID ?? request.caller_session
+        request.caller_agent = context?.agent ?? request.caller_agent
+        const result = compactRunResult(await broker.run(request))
+        return { output: result, content: JSON.stringify(result) }
+      },
+    },
+
+    {
+      name: "release",
+      description:
+        "Release a claimed task as done, failed, or cancelled, then refresh the git commits on that box.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: BoxesRpc.methods.release.input,
+      output: { type: "object" },
+      execute: async (input: any) => {
+        const task = broker.release(String(input.task_id), {
+          ...(input.status !== undefined ? { status: input.status } : {}),
+          ...(input.error !== undefined ? { error: input.error } : {}),
+        })
+        if (task) {
+          // Rule 6: wait for the lease-end sweep so an explicit release comes
+          // back with the box already clean and ready to pick again.
+          await broker.cleanupTask?.(task.box_key, task.id).catch(() => false)
+          try {
+            await broker.refreshRepos(task.box_key)
+          } catch {
+            /* the lease is released either way; a failed refresh just leaves old commits */
+          }
+        }
+        const result = { ok: task !== null, task: task ? compactTask(task) : null }
+        return { output: result, content: JSON.stringify(result) }
+      },
+    },
+
+    {
+      name: "repos",
+      description:
+        "Query checked-out git repos, worktrees, branches, HEAD commits, and dirty flags across boxes.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: BoxesRpc.methods.repos.input,
+      output: { type: "object" },
+      execute: async (input: any) => {
+        const result = collectRepos(broker, input)
+        return { output: result, content: JSON.stringify(result) }
+      },
+    },
+
+    {
+      name: "drain",
+      description: "Set a box's state to active, draining, disabled, or retired.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: BoxesRpc.methods.drain.input,
+      output: { type: "object" },
+      execute: async (input: any) => {
+        const box = broker.setState(String(input.key), input.state as BoxState)
+        const result = { ok: box !== null, box: box ? compactBoxRow(box) : null }
+        return { output: result, content: JSON.stringify(result) }
+      },
+    },
+
+    {
+      name: "refresh",
+      description: "Trigger an immediate load probe, optionally also the repo probe, for one box or all of them.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: BoxesRpc.methods.refresh.input,
+      output: { type: "object" },
+      execute: async (input: any) => {
+        const result = await broker.refresh({
+          ...(input?.box !== undefined ? { boxKey: input.box } : {}),
+          ...(input?.repos !== undefined ? { repos: input.repos } : {}),
+          ...(input?.target_path !== undefined ? { targetPath: input.target_path } : {}),
+        })
+        const output = { probed: result.probed, errors: result.errors }
+        return { output, content: JSON.stringify(output) }
+      },
+    },
+
+    {
+      name: "clean",
+      description:
+        "Plan or run managed worktree GC on worker boxes. dry_run defaults to true; pass dry_run: false to delete. " +
+        "Never removes master boxes, active locks, or worktrees with a running process.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: BoxesRpc.methods.clean.input,
+      output: { type: "object" },
+      execute: async (input: any) => {
+        const result = await broker.clean(toCleanRequest(input))
+        return { output: result, content: JSON.stringify(result) }
+      },
+    },
+  ]
+}
+
+/** The ten RPC handlers, one per `BoxesRpc.methods` entry. */
+export function createRpcHandlers(broker: FleetBroker) {
+  return {
+    snapshot: async (input: any) =>
+      typeof broker.snapshotWithTitles === "function"
+        ? broker.snapshotWithTitles(input?.history_limit)
+        : broker.getSnapshot(input?.history_limit),
+    register: async (input: any) => broker.register(toRegisterInput(input)),
+    remove: async (input: any) => ({ removed: broker.remove(String(input.key)) }),
+    pick: async (input: any) => {
+      const request: any = toPickRequest(input)
+      if (request.queue_wait_ms === undefined && typeof input?.wait_ms === "number") {
+        request.queue_wait_ms = input.wait_ms
+      }
+      const queued = request.queue === true || (request.queue_wait_ms ?? 0) > 0
+      return queued && typeof broker.pickOrWait === "function" ? broker.pickOrWait(request) : broker.pick(request)
+    },
+    run: async (input: any) => broker.run(toRunRequest(input)),
+    release: async (input: any) => {
+      const task = broker.release(String(input.task_id), {
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.error !== undefined ? { error: input.error } : {}),
+      })
+      // Rule 6: an explicit release also waits for the cleanup to finish so the
+      // caller sees a box that is already safe to re-pick.
+      if (task) await broker.cleanupTask?.(task.box_key, task.id).catch(() => false)
+      return { ok: task !== null, task }
+    },
+    drain: async (input: any) => {
+      const box = broker.setState(String(input.key), input.state as BoxState)
+      return { ok: box !== null, box }
+    },
+    repos: async (input: any) => collectRepos(broker, input),
+    refresh: (input: any) =>
+      broker.refresh({
+        ...(input?.box !== undefined ? { boxKey: input.box } : {}),
+        ...(input?.repos !== undefined ? { repos: input.repos } : {}),
+        ...(input?.target_path !== undefined ? { targetPath: input.target_path } : {}),
+      }),
+    clean: async (input: any) => broker.clean(toCleanRequest(input)),
+  }
+}
+
+/** Adds the namespace and all nine tools to a Code Mode tools registry. */
+export function registerBoxesTools(tools: any, broker: FleetBroker): void {
+  tools.namespace?.({ name: NAMESPACE, description: NAMESPACE_DESCRIPTION })
+  for (const definition of createToolDefinitions(broker)) tools.add(definition)
+}
+
+/** Machine prefix of a shell workdir such as `worker-1:~/projects`; `local` is never leased. */
+export function parseWorkdirBoxKey(workdir: string): string | undefined {
+  const match = workdir.match(/^([^/:\\]+):/)
+  if (!match) return undefined
+  const key = match[1].trim()
+  if (!key || key === "local") return undefined
+  // A single letter is a Windows drive, not a paired machine id.
+  if (/^[A-Za-z]$/.test(key)) return undefined
+  return key
+}
+
+/**
+ * Scope plain `tools.shell({ workdir: "worker-N:..." })` commands to the
+ * active manual claim's task, so a picked lease's cgroup/Docker labels cover
+ * every command the session runs. Returns a disposer, or null when the host
+ * exposes no `ctx.tool.hook` (older builds) or registration fails.
+ */
+export function registerShellCommandHook(ctx: any, broker: FleetBroker): (() => void) | null {
+  if (typeof ctx?.tool?.hook !== "function") return null
+  try {
+    const subscription: any = ctx.tool.hook("execute.before", async (event: any, hookContext?: any) => {
+      try {
+        if (!event || event.tool !== "shell") return
+        const workdir = event.input?.workdir
+        const command = event.input?.command
+        if (typeof workdir !== "string" || typeof command !== "string") return
+        const boxKey = parseWorkdirBoxKey(workdir)
+        if (!boxKey) return
+        if (typeof broker.wrapShellCommandForSession !== "function") return
+        const context = hookContext ?? event.context ?? ctx
+        const sessionID = event.sessionID ?? context?.sessionID
+        event.input.command = await broker.wrapShellCommandForSession(boxKey, sessionID, command)
+      } catch (error) {
+        warn(`couldn't scope a shell command: ${error}`)
+      }
+    })
+    if (typeof subscription === "function") return subscription
+    if (subscription && typeof subscription.unsubscribe === "function") {
+      return () => subscription.unsubscribe()
+    }
+    return null
+  } catch (error) {
+    warn(`couldn't hook execute.before: ${error}`)
+    return null
+  }
+}
+
+export default {
+  id: "opencode-machines-plugin",
+
+  async setup(ctx: any) {
+    const options = readOptions(ctx?.options)
+
+    // Loaded lazily so this module (and its tests) works before/without the poller being built.
+    const { getSharedBroker } = await import("./server/poller.ts")
+    const { broker, releaseRef } = getSharedBroker(options)
+    broker.start()
+
+    let rpc: any = null
+    if (typeof ctx?.rpc?.register === "function") {
+      try {
+        rpc = await ctx.rpc.register(BoxesRpc, createRpcHandlers(broker))
+      } catch (error) {
+        warn(`couldn't register the boxes RPC: ${error}`)
+      }
+    }
+
+    // at most one "changed" event per debounce window, with a fresh snapshot at flush time
+    let changeTimer: ReturnType<typeof setTimeout> | null = null
+    const flushChanged = () => {
+      changeTimer = null
+      const events = rpc?.events
+      if (!events || typeof events.emit !== "function") return
+      try {
+        const snapshot = broker.getSnapshot(0)
+        let active = 0
+        for (const box of snapshot.boxes) active += box.active_tasks.length
+        const emitted: any = events.emit("changed", {
+          at_ms: Date.now(),
+          boxes: snapshot.boxes.length,
+          active_tasks: active,
+        })
+        if (emitted && typeof emitted.catch === "function") emitted.catch(() => {})
+      } catch {
+        /* events are advisory; a failed emit must not break the daemon */
+      }
+    }
+    const scheduleChanged = () => {
+      if (changeTimer !== null) return
+      changeTimer = setTimeout(flushChanged, CHANGE_DEBOUNCE_MS)
+      ;(changeTimer as any)?.unref?.()
+    }
+    let offChange: () => void = () => {}
+    try {
+      offChange = broker.onChange(scheduleChanged)
+    } catch (error) {
+      warn(`couldn't subscribe to broker changes: ${error}`)
+    }
+
+    // shell.created / shell.exited from the host, in whichever subscription shape it exposes
+    let stopShellEvents: (() => void) | null = null
+    const handleEvent = (event: unknown) => {
+      const parsed = parseShellEvent(event)
+      if (!parsed) return
+      try {
+        broker.handleShellEvent(parsed.type, parsed.info)
+      } catch (error) {
+        warn(`couldn't record a shell event: ${error}`)
+      }
+    }
+    if (typeof ctx?.event?.subscribe === "function") {
+      try {
+        const subscription: any = await ctx.event.subscribe((event: unknown) => handleEvent(event))
+        if (typeof subscription === "function") {
+          stopShellEvents = subscription
+        } else if (subscription && typeof subscription.unsubscribe === "function") {
+          stopShellEvents = () => subscription.unsubscribe()
+        } else if (subscription && typeof subscription[Symbol.asyncIterator] === "function") {
+          let closed = false
+          stopShellEvents = () => {
+            closed = true
+          }
+          void (async () => {
+            try {
+              for await (const event of subscription) {
+                if (closed) break
+                handleEvent(event)
+              }
+            } catch {
+              /* the host closed the stream */
+            }
+          })()
+        }
+      } catch (error) {
+        warn(`couldn't subscribe to shell events: ${error}`)
+      }
+    }
+
+    if (typeof ctx?.tool?.transform === "function") {
+      try {
+        await ctx.tool.transform((tools: any) => registerBoxesTools(tools, broker))
+      } catch (error) {
+        warn(`couldn't register the boxes tools: ${error}`)
+      }
+    }
+
+    // Regular `tools.shell({ workdir: "worker-N:..." })` calls during a manual
+    // pick run inside that lease's task scope. Never load-critical.
+    let stopToolHook: (() => void) | null = null
+    if (typeof ctx?.tool?.hook === "function") {
+      try {
+        stopToolHook = registerShellCommandHook(ctx, broker)
+      } catch (error) {
+        warn(`couldn't hook execute.before: ${error}`)
+      }
+    }
+
+    return () => {
+      try {
+        offChange()
+      } catch {
+        /* ignore */
+      }
+      if (changeTimer !== null) {
+        clearTimeout(changeTimer)
+        changeTimer = null
+      }
+      try {
+        stopShellEvents?.()
+      } catch {
+        /* ignore */
+      }
+      try {
+        stopToolHook?.()
+      } catch {
+        /* ignore */
+      }
+      try {
+        releaseRef()
+      } catch {
+        /* ignore */
+      }
+    }
+  },
+}
+
+// ---------------------------------------------------------------------------
+// mapping helpers
+// ---------------------------------------------------------------------------
+
+function readOptions(raw: any): PluginOptions {
+  const options: any = {}
+  if (!raw || typeof raw !== "object") return options
+  if (typeof raw.dbPath === "string") options.dbPath = raw.dbPath
+  if (typeof raw.boxesFile === "string") options.boxesFile = raw.boxesFile
+  if (Array.isArray(raw.scanRoots)) {
+    options.scanRoots = raw.scanRoots.filter((value: unknown) => typeof value === "string")
+  }
+  if (typeof raw.serverUrl === "string") options.serverUrl = raw.serverUrl
+  if (typeof raw.poll === "boolean") options.poll = raw.poll
+  if (typeof raw.reservedFreeBoxes === "number") options.reservedFreeBoxes = raw.reservedFreeBoxes
+  return options as PluginOptions
+}
+
+function toRegisterInput(input: any): RegisterBoxInput {
+  const out: any = { key: String(input.key), transport: input.transport }
+  const copy = [
+    "name",
+    "address",
+    "role",
+    "state",
+    "os",
+    "arch",
+    "cores",
+    "max_slots",
+    "load_ceiling",
+    "notes",
+    "gc_enabled",
+  ]
+  for (const field of copy) {
+    if (input?.[field] !== undefined) out[field] = input[field]
+  }
+  if (Array.isArray(input?.tags)) out.tags = input.tags
+  if (Array.isArray(input?.scan_roots)) out.scan_roots = input.scan_roots
+  if (input?.ram_mb !== undefined && input.ram_mb !== null) {
+    out.ram_bytes = Math.round(Number(input.ram_mb) * 1024 * 1024)
+  }
+  if (input?.ram_bytes !== undefined && input.ram_bytes !== null && out.ram_bytes === undefined) {
+    out.ram_bytes = input.ram_bytes
+  }
+  return out as RegisterBoxInput
+}
+
+function toPickRequest(input: any): PickRequest {
+  const out: any = { repos: [] }
+  const copy = [
+    "title",
+    "kind",
+    "repos",
+    "mode",
+    "est_ram_mb",
+    "est_cores",
+    "os",
+    "arch",
+    "tags",
+    "need_paired",
+    "box",
+    "grace_sec",
+    "claim_key",
+    "dry_run",
+    "caller_session",
+    "caller_agent",
+    "est_duration_min",
+    "long",
+    "queue",
+    "queue_wait_ms",
+  ]
+  for (const field of copy) {
+    if (input?.[field] !== undefined) out[field] = input[field]
+  }
+  return out as PickRequest
+}
+
+function toRunRequest(input: any): RunRequest {
+  const out: any = { ...toPickRequest(input), command: String(input?.command ?? "") }
+  const copy = ["workdir", "wait_ms"]
+  for (const field of copy) {
+    if (input?.[field] !== undefined) out[field] = input[field]
+  }
+  return out as RunRequest
+}
+
+function toCleanRequest(input: any): CleanRequest {
+  const out: any = {}
+  const copy = ["box", "repo", "older_than_hours", "force", "dry_run"]
+  for (const field of copy) {
+    if (input?.[field] !== undefined) out[field] = input[field]
+  }
+  return out as CleanRequest
+}
+
+// ---------------------------------------------------------------------------
+// compact shapes
+// ---------------------------------------------------------------------------
+
+function compactBoxRow(box: BoxRow) {
+  return {
+    id: box.id,
+    key: box.key,
+    name: box.name,
+    is_master: box.is_master === 1,
+    transport: box.transport,
+    address: box.address,
+    role: box.role,
+    state: box.state,
+    os: box.os,
+    arch: box.arch,
+    cores: box.cores,
+    ram_bytes: box.ram_bytes,
+    max_slots: box.max_slots,
+    load_ceiling: box.load_ceiling,
+    tags: box.tags,
+    scan_roots: box.scan_roots,
+    notes: box.notes,
+    last_seen_ms: box.last_seen_ms,
+    last_error: box.last_error,
+  }
+}
+
+function compactTask(task: TaskRow) {
+  return {
+    id: task.id,
+    box_key: task.box_key,
+    title: task.title,
+    kind: task.kind,
+    status: task.status,
+    mode: task.mode,
+    shell_id: task.shell_id,
+    owner_session: task.owner_session,
+    lease_expires_at_ms: task.lease_expires_at_ms,
+    heartbeat_at_ms: task.heartbeat_at_ms,
+    ended_at_ms: task.ended_at_ms,
+    error: task.error,
+    hung: Boolean(task.hung_since_ms),
+    hung_since_ms: task.hung_since_ms,
+    hung_reason: task.hung_reason,
+    repos: task.repos.map((repo) => ({
+      repo: repo.repo_slug,
+      checkout_path: repo.checkout_path,
+      target_commit: repo.target_commit,
+      target_branch: repo.target_branch,
+      mode: repo.mode,
+    })),
+  }
+}
+
+function compactPickResult(result: any) {
+  return {
+    ok: result.ok,
+    box: result.task?.box_key ?? result.selected?.box_key ?? result.box ?? null,
+    reason: result.reason,
+    existing_claim: result.existing_claim ?? false,
+    selected: result.selected ? compactRanked(result.selected) : null,
+    task: result.task ? compactTask(result.task) : null,
+    ranked: (result.ranked ?? []).slice(0, 10).map(compactRanked),
+    excluded: result.excluded ?? [],
+    queued_wait_ms: result.queued_wait_ms ?? null,
+  }
+}
+
+function compactRunResult(result: RunResult) {
+  return {
+    ok: result.ok,
+    box: result.box,
+    task_id: result.task_id,
+    shell_id: result.shell_id,
+    workdir: result.workdir,
+    status: result.status,
+    exited: result.exited,
+    exit_code: result.exit_code,
+    output_tail: result.output_tail,
+    lease_released: result.lease_released,
+    reason: result.reason,
+    selected: result.selected ? compactRanked(result.selected) : null,
+    queued_wait_ms: result.queued_wait_ms ?? null,
+  }
+}
+
+function compactRanked(ranked: any) {
+  return {
+    box_id: ranked.box_id,
+    box_key: ranked.box_key,
+    box_name: ranked.box_name,
+    transport: ranked.transport,
+    admissible: ranked.admissible,
+    admission_reasons: ranked.admission_reasons,
+    active_excl_tasks: ranked.active_excl_tasks,
+    active_ro_tasks: ranked.active_ro_tasks,
+    coverage: ranked.coverage,
+    repo_matches: (ranked.repo_matches ?? []).map((match: any) => ({
+      repo: match.repo,
+      score: match.score,
+      tier: match.tier,
+      checkout_path: match.checkout_path,
+      needs_worktree: match.needs_worktree,
+      common_git_dir: match.common_git_dir,
+    })),
+    load_eff_per_core: ranked.load_eff_per_core,
+    cpu_pct: ranked.cpu_pct,
+    mem_avail_eff_bytes: ranked.mem_avail_eff_bytes,
+    disk_free_bytes: ranked.disk_free_bytes,
+    summary: ranked.summary,
+  }
+}
+
+async function listBoxes(broker: FleetBroker, historyLimit?: number) {
+  // Titles are part of the owner view, so refresh any the cache lacks first.
+  const snapshot =
+    typeof broker.snapshotWithTitles === "function"
+      ? await broker.snapshotWithTitles(historyLimit)
+      : broker.getSnapshot(historyLimit)
+  return {
+    generated_at_ms: snapshot.generated_at_ms,
+    db_path: snapshot.db_path,
+    polling: snapshot.polling,
+    last_poll_at_ms: snapshot.last_poll_at_ms,
+    poll_age_ms: snapshot.poll_age_ms ?? null,
+    poll_stalled: snapshot.poll_stalled ?? false,
+    poll_stall_reason: snapshot.poll_stall_reason ?? null,
+    interval_ms: snapshot.interval_ms,
+    reserved_free_boxes: snapshot.reserved_free_boxes ?? 0,
+    free_workers: snapshot.free_workers ?? 0,
+    wait_queue: snapshot.wait_queue ?? [],
+    boxes: snapshot.boxes.map((box) => ({
+      id: box.id,
+      key: box.key,
+      name: box.name,
+      is_master: box.is_master,
+      transport: box.transport,
+      role: box.role,
+      state: box.state,
+      status: box.status,
+      connection: box.connection ?? null,
+      os: box.os,
+      arch: box.arch,
+      cores: box.cores,
+      ram_bytes: box.ram_bytes,
+      ram_free_bytes: box.latest?.mem_avail ?? null,
+      load1: box.load ?? box.latest?.load1 ?? null,
+      free_ram_mb: box.free_ram_mb ?? null,
+      cpu_pct: box.latest?.cpu_pct ?? null,
+      pressure: box.latest?.pressure ?? null,
+      active_tasks: box.active_tasks.length,
+      hung_tasks: box.active_tasks.filter((task) => task.hung_since_ms != null).length,
+      needs_clean: box.needs_clean,
+      dirty_reason: box.dirty_reason,
+      claims: box.claims ?? [],
+      tasks: box.active_tasks.map(compactTask),
+      repo_count: box.checkouts.length,
+      last_seen_ms: box.last_seen_ms,
+      last_repo_scan_ms: box.last_repo_scan_ms,
+      last_error: box.last_error,
+      tags: box.tags,
+    })),
+  }
+}
+
+function collectRepos(broker: FleetBroker, input: any) {
+  const boxKey = typeof input?.box === "string" && input.box ? input.box : undefined
+  const repo = typeof input?.repo === "string" && input.repo ? input.repo : undefined
+
+  const checkouts = broker.db.listCheckouts({
+    ...(boxKey !== undefined ? { boxKey } : {}),
+    ...(repo !== undefined ? { repo } : {}),
+  })
+
+  const repos = checkouts.map((checkout) => ({
+    box_key: checkout.box_key,
+    box_name: checkout.box_name,
+    repo: checkout.repo_slug,
+    path: checkout.path,
+    branch: checkout.branch,
+    head_sha: checkout.head_sha,
+    dirty: checkout.dirty === 1,
+    dirty_count: checkout.dirty_count,
+    is_worktree: checkout.is_worktree === 1,
+    remote_url: checkout.remote_url,
+    owner_session: checkout.owner_session,
+    checked_at_ms: checkout.checked_at_ms,
+  }))
+  const boxes = new Set(checkouts.map((checkout) => checkout.box_key)).size
+  return { boxes, repos }
+}
+
+// ---------------------------------------------------------------------------
+// shell events
+// ---------------------------------------------------------------------------
+
+export function parseShellEvent(
+  event: any,
+): { type: "created" | "exited" | "deleted"; info: ShellEventInfo } | null {
+  if (!event || typeof event !== "object") return null
+  const type = event.type ?? event.name ?? event.event ?? event.kind
+  if (type !== "shell.created" && type !== "shell.exited" && type !== "shell.deleted") return null
+
+  const payload = event.properties ?? event.data ?? event.payload ?? event
+  const detail = payload?.info ?? payload ?? {}
+  const metadata = detail.metadata ?? payload?.metadata ?? {}
+  const info: {
+    id?: string
+    cwd?: string
+    file?: string
+    sessionID?: string
+    exitCode?: number | null
+    status?: string
+  } = {}
+  const id = detail.id ?? detail.shell_id ?? detail.shellID ?? detail.shellId
+  // The shell's output file carries the machine prefix even when cwd is missing.
+  const file = detail.file
+  const cwd = detail.cwd ?? detail.directory
+  const sessionID =
+    metadata.sessionID ?? metadata.session_id ?? detail.sessionID ?? detail.session_id
+  if (typeof id === "string") info.id = id
+  if (typeof file === "string") info.file = file
+  if (typeof cwd === "string") info.cwd = cwd
+  if (typeof sessionID === "string") info.sessionID = sessionID
+  const exitCode = detail.exitCode ?? detail.exit_code ?? detail.exit ?? detail.code
+  if (typeof exitCode === "number") info.exitCode = exitCode
+  else if (type !== "shell.created") info.exitCode = null
+  if (typeof detail.status === "string") info.status = detail.status
+  const kind = type === "shell.created" ? "created" : type === "shell.exited" ? "exited" : "deleted"
+  return { type: kind, info }
+}
+
+const warn = (message: string) => console.warn(`[opencode-machines] ${message}`)

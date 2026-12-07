@@ -1,0 +1,14 @@
+{
+  "name": "opencode-machines-plugin",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode server + Rune desktop plugin for tracking boxes, load, task leases, worktree GC, and multi-repo checkouts/commits in SQLite.",
+  "exports": {
+    ".": "./server.ts",
+    "./server": "./server.ts"
+  },
+  "scripts": {
+    "test": "bun test server/"
+  }
+}

@@ -1,0 +1,6 @@
+id = "machines"
+name = "Machines"
+version = "0.1.0"
+contract = "1.14"
+description = "View live load across your OpenCode servers and paired machines"
+entry = "init.js"

@@ -1,0 +1,2726 @@
+/**
+ * FleetBroker — the stateful poller that ties FleetDb, the box transport and
+ * the placement ranker together.
+ *
+ * One broker per OpenCode server process owns:
+ *   • the master ("local") box and any paired/SSH boxes,
+ *   • the 15s Tier A load probe and 3m Tier B checkout scan,
+ *   • task leases (claim, heartbeat, release, reaping, shell events),
+ *   • a process-global singleton shared by every OpenCode project Location.
+ *
+ * Every database mutation that a caller can observe goes through here, so the
+ * RPC layer only has to subscribe to onChange() to know when to re-broadcast.
+ */
+
+import { randomBytes } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
+import { homedir, hostname } from "node:os"
+import path from "node:path"
+
+import { FleetDb } from "./db.ts"
+import {
+  buildWorktreeListScript,
+  buildWorktreeRemoveScript,
+  parseWorktreeList,
+  parseWorktreeRemoveOutput,
+  planBoxClean,
+} from "./gc.ts"
+import {
+  buildCgroupAliveScript,
+  buildCgroupCleanupScript,
+  buildIdleBoxSweepScript,
+  wrapCommandInTaskScope,
+} from "./cgroup.ts"
+import { buildTierBScript, cpuPercent, parseTierA, parseTierB, TIER_A_SCRIPT } from "./probes.ts"
+import type { TickBaseline, TierAResult } from "./probes.ts"
+import { countFreeWorkers, rankBoxes } from "./rank.ts"
+import { buildLegacyWorkerBusyScript, createDefaultTransport } from "./transport.ts"
+import type { BoxTransportRunner, ShellStatusInfo } from "./transport.ts"
+import {
+  expandHomePath,
+  isGcEnabled,
+  isLongTaskRequest,
+  isMasterBox,
+  managedWorktreePath,
+  normalizeRepoSlug,
+} from "./types.ts"
+import type {
+  BoxRow,
+  BoxState,
+  BoxTransport,
+  CheckoutRow,
+  CleanBoxResult,
+  CleanRequest,
+  CleanResult,
+  ExcludedBox,
+  FleetSnapshot,
+  PickRequest,
+  PickResult,
+  PluginOptions,
+  RankedBox,
+  RegisterBoxInput,
+  RunRequest,
+  RunResult,
+  TaskOwnerView,
+  TaskRow,
+  WaitQueueEntry,
+} from "./types.ts"
+
+/*
+ * Constants mirrored from ./types.ts. They are repeated locally so this module
+ * does not execute that contracts file at runtime (the rest of the server has
+ * the same rule); keep them in sync if the shared values change.
+ */
+const TIER_A_INTERVAL_MS = 15_000
+const TIER_B_INTERVAL_MS = 180_000
+const PRUNE_INTERVAL_MS = 3_600_000
+const REAPER_INTERVAL_MS = 5_000
+const STALE_AFTER_MS = 45_000
+/** A periodic poller with no completed Tier A pass for this long is reported stalled. */
+const POLL_STALL_AFTER_MS = 45_000
+/** What `boxes.list` says when a Tier A probe had to be evicted. */
+const STALLED_PROBE_ERROR = "Tier A probe stalled (>45s); evicted"
+/** Inter-command grace kept after a manual pick or its last shell exits (15 minutes). */
+const DEFAULT_GRACE_SEC = 900
+/**
+ * A "running" shell whose box reports ALIVE=0 on an online Linux box is a
+ * phantom (the remote process died, the API record did not) after this long.
+ */
+const PHANTOM_SHELL_GRACE_MS = 60_000
+const HUNG_AFTER_MS = 15 * 60 * 1000
+const HUNG_MAX_CPU_PCT = 5
+const HUNG_MAX_LOAD_PER_CORE = 0.08
+const DEFAULT_RUN_WAIT_MS = 5_000
+const MAX_RUN_WAIT_MS = 60_000
+const RUN_OUTPUT_TAIL_BYTES = 16 * 1024
+const RUN_POLL_MS = 100
+const GC_INTERVAL_MS = 60 * 60 * 1000
+const GC_PRESSURE_COOLDOWN_MS = 10 * 60 * 1000
+const GC_LOW_DISK_BYTES = 10 * 1024 * 1024 * 1024
+const GC_CACHE_EVICT_BYTES = 8 * 1024 * 1024 * 1024
+/** Free workers kept for short work when no option or env overrides it. */
+const DEFAULT_RESERVED_FREE_BOXES = 1
+/** Default fair-queue wait when `queue: true` carries no explicit wait (5 minutes). */
+const DEFAULT_QUEUE_WAIT_MS = 300_000
+/** Hard cap on any queued wait (30 minutes). */
+const MAX_QUEUE_WAIT_MS = 1_800_000
+/** Bound on cached session titles, so a long-lived broker cannot grow without limit. */
+const SESSION_TITLE_CACHE_MAX = 500
+/** How long `snapshotWithTitles()` waits for fresh titles before answering anyway. */
+const SNAPSHOT_TITLE_TIMEOUT_MS = 1_500
+
+/** Default SQLite location, shared with the rest of the plugin. */
+const DEFAULT_DB_PATH = path.join(homedir(), ".local/share/opencode-machines/fleet.db")
+/** Optional hand-maintained box list imported on boot. */
+const DEFAULT_BOXES_FILE = path.join(homedir(), ".config/opencode/boxes.json")
+/** Key of the process-global broker registry. */
+const SHARED_REGISTRY_KEY = "__opencodeMachinesBrokers"
+/** Key of the process-global cross-generation holder map (see `getSharedBroker`). */
+const SHARED_HOLDERS_KEY = "__opencodeMachinesHolders"
+
+/** One `shell.*` event from the host: created, exited or deleted. */
+export interface ShellEventInfo {
+  readonly id?: string
+  readonly cwd?: string
+  readonly file?: string
+  readonly sessionID?: string
+  readonly exitCode?: number | null
+  readonly status?: string
+}
+
+/** A shell the broker saw start on a box, tracked until it exits or the reaper loses it. */
+interface RunningShell {
+  readonly id: string
+  readonly boxKey: string
+  readonly sessionId: string | null
+  readonly taskId: string
+  readonly startedAtMs: number
+  /** True when the shell predates the lease and was adopted from `unattachedShells`. */
+  readonly adopted?: boolean
+}
+
+/** The last known exit of a shell id, kept briefly so a shell that exits while its lineage resolves is still recorded. */
+interface RecentExit {
+  readonly exitCode: number | null
+  readonly atMs: number
+}
+
+/** One queued `pickOrWait` caller, held until a fair drain can grant it a box. */
+interface WaitQueueWaiter {
+  readonly id: string
+  readonly seq: number
+  readonly request: PickRequest
+  readonly sessionId: string | null
+  readonly enqueuedAtMs: number
+  readonly deadlineMs: number
+  timer: ReturnType<typeof setTimeout> | null
+  settled: boolean
+  resolve: (result: PickResult) => void
+}
+
+/** The public broker contract used by server.ts, tools and tests. */
+export interface FleetBroker {
+  readonly db: FleetDb
+  readonly transport: BoxTransportRunner
+  readonly dbPath: string
+  /** True when this broker was created with the poller enabled (`poll !== false`). */
+  readonly pollEnabled?: boolean
+  /** True while the poll timers are armed on a started, non-stopped broker. */
+  isPolling?(): boolean
+  start(): void
+  stop(): void
+  onChange(listener: () => void): () => void
+  refresh(opts?: { boxKey?: string; repos?: boolean; targetPath?: string }): Promise<{ probed: number; errors: number }>
+  refreshRepos(boxKey: string, targetPath?: string): Promise<number>
+  clean(request?: CleanRequest): Promise<CleanResult>
+  pick(request: PickRequest): PickResult
+  /** Pick now, or wait in the fair FIFO queue until a box frees up or the wait expires. */
+  pickOrWait(request: PickRequest, opts?: { signal?: AbortSignal }): Promise<PickResult>
+  /** Waiters in fair order, shaped for `boxes.list` and operators. */
+  listWaitQueue(): readonly WaitQueueEntry[]
+  /** Try to grant queued waiters against current capacity. */
+  drainWaitQueue(): void
+  /** Pick a worker, start the command in a shell and (optionally) wait for it to exit. */
+  run(request: RunRequest): Promise<RunResult>
+  /** Check tracked shells and idle manual claims for liveness, cleaning up dead work. */
+  reapTasks(): Promise<{ released: number; expired: number; hung: number; cleaned: number; phantom: number }>
+  register(input: RegisterBoxInput): BoxRow
+  remove(key: string): boolean
+  setState(key: string, state: BoxState): BoxRow | null
+  release(taskId: string, opts?: { status?: "done" | "failed" | "cancelled"; error?: string | null }): TaskRow | null
+  /**
+   * Await the cleanup a finished lease started, or start one when the box is
+   * still flagged. Every release path uses it so explicit `boxes.release`
+   * returns only once the box is clean and ready to pick again (Rule 6).
+   */
+  cleanupTask?(boxKey: string, taskId: string): Promise<boolean>
+  /**
+   * Wrap a plain `tools.shell` command in the active manual claim's task scope
+   * (systemd slice, Docker proxy and `OPENCODE_TASK_ID`), when the session (or
+   * an ancestor) owns a lease on that box. Returns the command unchanged when
+   * no claim matches or the box cannot scope it.
+   */
+  wrapShellCommandForSession?(boxKey: string, sessionId: string | undefined, command: string): Promise<string>
+  handleShellEvent(type: "created" | "exited" | "deleted", info: ShellEventInfo): void
+  /** One owner view of the fleet: boxes with flat status/claim fields plus the wait queue. */
+  snapshot(historyLimit?: number): FleetSnapshot
+  /** `snapshot()` after resolving any missing session titles (never fails; bounded wait). */
+  snapshotWithTitles(historyLimit?: number): Promise<FleetSnapshot>
+  getSnapshot(historyLimit?: number): FleetSnapshot
+  importBoxesFile(filePath: string): number
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim().length > 0) return error.message.trim()
+  const text = String(error).trim()
+  return text.length > 0 ? text : "probe failed"
+}
+
+/** Human-readable explanation when no worker survived the ranker's hard gates. */
+function buildNoBoxReason(excluded: readonly ExcludedBox[]): string {
+  if (excluded.length === 0) return "no worker boxes are registered"
+  return (
+    "no eligible worker box: " +
+    excluded.map((entry) => entry.box_key + " (" + entry.reason + ")").join(", ")
+  )
+}
+
+/** Extract the machine prefix from a shell cwd such as `mac:/Users/me`. */
+function parseBoxKey(cwd: string | undefined): string | undefined {
+  if (typeof cwd !== "string") return undefined
+  const match = cwd.match(/^([^/:\\]+):/)
+  if (!match) return undefined
+  const key = match[1].trim()
+  if (!key) return undefined
+  // A single letter is a Windows drive, not a paired machine id.
+  if (/^[A-Za-z]$/.test(key)) return undefined
+  return key
+}
+
+/**
+ * Best-effort home directory for a box whose Tier A probe has not reported one
+ * yet: the prefix before /projects/ on an existing checkout or common git dir.
+ */
+function deriveHomeDir(
+  matches: ReadonlyArray<{ checkout_path: string | null; common_git_dir: string | null }>,
+): string | null {
+  for (const match of matches) {
+    for (const candidate of [match.checkout_path, match.common_git_dir]) {
+      if (!candidate) continue
+      const at = candidate.indexOf("/projects/")
+      if (at > 0) return candidate.slice(0, at)
+    }
+  }
+  return null
+}
+
+/** Resolve the shared-registry key: absolute paths, memory and URI databases kept verbatim. */
+function resolveDbPath(dbPath: string | undefined): string {
+  const raw = dbPath?.trim() || DEFAULT_DB_PATH
+  if (raw === ":memory:" || raw.startsWith("file:")) return raw
+  return path.resolve(raw)
+}
+
+/* -------------------------------------------------------------------------- */
+/* boxes.json import                                                          */
+/* -------------------------------------------------------------------------- */
+
+interface BoxFileEntry {
+  readonly key?: unknown
+  readonly name?: unknown
+  readonly address?: unknown
+  readonly host?: unknown
+  readonly transport?: unknown
+  readonly role?: unknown
+  readonly state?: unknown
+  readonly os?: unknown
+  readonly arch?: unknown
+  readonly tags?: unknown
+  readonly scan_roots?: unknown
+  readonly notes?: unknown
+  readonly max_slots?: unknown
+  readonly load_ceiling?: unknown
+}
+
+function stringField(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined
+}
+
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const list = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+  return list.length > 0 ? list : undefined
+}
+
+function numberField(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+function toTransport(value: unknown): BoxTransport {
+  return value === "paired" || value === "local" || value === "ssh" ? value : "ssh"
+}
+
+function toBoxState(value: unknown): BoxState | undefined {
+  return value === "active" || value === "draining" || value === "disabled" || value === "retired"
+    ? value
+    : undefined
+}
+
+function parseBoxesFile(filePath: string): RegisterBoxInput[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(filePath, "utf8"))
+  } catch {
+    return []
+  }
+
+  const rawList: unknown = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray((parsed as { boxes?: unknown }).boxes)
+      ? (parsed as { boxes: unknown[] }).boxes
+      : []
+
+  const inputs: RegisterBoxInput[] = []
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue
+    const raw = item as BoxFileEntry
+    const address = stringField(raw.address) ?? stringField(raw.host) ?? null
+    const key = stringField(raw.key) ?? stringField(raw.name) ?? address
+    if (!key) continue
+
+    const transport = toTransport(raw.transport)
+    const role =
+      raw.role === "worker" || raw.role === "monitor" || raw.role === "master" ? raw.role : undefined
+    inputs.push({
+      key,
+      name: stringField(raw.name) ?? key,
+      transport,
+      address: transport === "local" ? null : address,
+      role,
+      state: toBoxState(raw.state),
+      os: stringField(raw.os),
+      arch: stringField(raw.arch),
+      tags: stringList(raw.tags),
+      scan_roots: stringList(raw.scan_roots),
+      notes: stringField(raw.notes),
+      max_slots: numberField(raw.max_slots),
+      load_ceiling: numberField(raw.load_ceiling),
+    })
+  }
+  return inputs
+}
+
+/* -------------------------------------------------------------------------- */
+/* Broker                                                                     */
+/* -------------------------------------------------------------------------- */
+
+/** Resolve how many free workers to keep for short work: option, then env, then default. */
+function resolveReservedFreeBoxes(value: number | undefined): number {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.floor(value))
+  const raw = process.env.OPENCODE_BOXES_RESERVED_FREE
+  if (raw !== undefined && raw.trim().length > 0) {
+    const parsed = Number.parseInt(raw.trim(), 10)
+    if (Number.isFinite(parsed)) return Math.max(0, parsed)
+  }
+  return DEFAULT_RESERVED_FREE_BOXES
+}
+
+export function createBroker(
+  opts: PluginOptions & {
+    db?: FleetDb
+    transport?: BoxTransportRunner
+    now?: () => number
+    sleep?: (ms: number) => Promise<void>
+    /** Optional deterministic id generator for model-based testing (defaults to randomBytes). */
+    nextId?: (prefix: "tsk" | "wait") => string
+  } = {},
+): FleetBroker {
+  const now = opts.now ?? (() => Date.now())
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms))
+  const nextId =
+    opts.nextId ??
+    ((prefix: "tsk" | "wait") => prefix + "_" + randomBytes(prefix === "tsk" ? 8 : 6).toString("hex"))
+  const db = opts.db ?? FleetDb.open(opts.dbPath)
+  const transport = opts.transport ?? createDefaultTransport({ serverUrl: opts.serverUrl })
+  const poll = opts.poll !== false
+  const scanRoots = opts.scanRoots ?? ["~/projects"]
+  /** Free workers long tasks must leave for short work. */
+  const reservedFreeBoxes = resolveReservedFreeBoxes(opts.reservedFreeBoxes)
+
+  let serverHostname = hostname()
+  let lastPollAtMs: number | null = null
+  /** When `start()` armed the poller, so a poller that never lands a poll can be reported. */
+  let startedAtMs: number | null = null
+  let started = false
+  let stopped = false
+
+  const listeners = new Set<() => void>()
+  const timers: Array<ReturnType<typeof setInterval>> = []
+  /** Linux /proc/stat tick memory, per box. */
+  const tickBaselines = new Map<string, TickBaseline>()
+  /** A probe already running for this box; callers await the same promise. */
+  const inFlightA = new Map<string, Promise<void>>()
+  /** When the in-flight Tier A probe for a box started, so a stuck one can be evicted. */
+  const inFlightASince = new Map<string, number>()
+  /** The controller of the in-flight Tier A probe, so an eviction can abort its transport I/O. */
+  const inFlightAAbort = new Map<string, AbortController>()
+  /** A checkout scan already running for this box; callers await the same promise. */
+  const inFlightB = new Map<string, Promise<number>>()
+  /** Worktree paths currently being deleted on each box (keyed by box.id). */
+  const gcInFlight = new Map<number, Set<string>>()
+  /** Last low-disk pressure GC run per box (keyed by box.id). */
+  const lastPressureGcMs = new Map<number, number>()
+  /** A smart reaper pass is already running; a 5s tick must not overlap it. */
+  let reapInFlight = false
+  /** In-flight lease-end cleanups, keyed `boxKey:taskId`, so overlapping paths run the kill script once. */
+  const cleanInFlight = new Map<string, Promise<boolean>>()
+  /** Shells seen starting on a box and not yet known to have finished, keyed by shell id. */
+  const runningShells = new Map<string, RunningShell>()
+  /** Live remote shells that arrived before a matching manual lease existed (promoted during reap if still running). */
+  const unattachedShells = new Map<string, { id: string; boxKey: string; sessionId: string; startedAtMs: number }>()
+  /** Recent shell exits, oldest first, capped at 200: fills the gap while a lineage lookup resolves. */
+  const recentExits = new Map<string, RecentExit>()
+  /** Session parent ids are immutable once a session exists, so results can be cached for the process lifetime. */
+  const sessionParentCache = new Map<string, string | null>()
+  /** Session titles for `boxes.list`, bounded at SESSION_TITLE_CACHE_MAX entries. */
+  const sessionTitleCache = new Map<string, string | null>()
+  /** Callers waiting for a free box, in enqueue order. */
+  const waiters: WaitQueueWaiter[] = []
+  /** Monotonic enqueue id for waiters. */
+  let waitSeq = 0
+  /** Monotonic grant counter, used to rotate sessions fairly. */
+  let grantSeq = 0
+  /** Last grant sequence per session; older grants go first. */
+  const lastGrantedSeq = new Map<string, number>()
+
+  function emit(): void {
+    for (const listener of [...listeners]) {
+      try {
+        listener()
+      } catch {
+        // A broken subscriber must never stop the poller.
+      }
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Session lineage                                                        */
+  /* ---------------------------------------------------------------------- */
+
+  /** Remember a shell's exit until the async lineage check for its creation resolves. */
+  function rememberExit(shellId: string, exitCode: number | null, atMs: number): void {
+    recentExits.delete(shellId)
+    recentExits.set(shellId, { exitCode, atMs })
+    while (recentExits.size > 200) {
+      const oldest = recentExits.keys().next().value
+      if (oldest === undefined) break
+      recentExits.delete(oldest)
+    }
+  }
+
+  /** The parent of a session, cached for the process lifetime (parentID never changes). */
+  async function sessionParent(sessionId: string): Promise<string | null> {
+    if (sessionParentCache.has(sessionId)) return sessionParentCache.get(sessionId) ?? null
+    if (typeof transport.getSessionParent !== "function") return null
+    let parent: string | null = null
+    try {
+      parent = await transport.getSessionParent(sessionId)
+    } catch {
+      return null
+    }
+    if (sessionParentCache.size >= 1000) {
+      const oldest = sessionParentCache.keys().next().value
+      if (oldest !== undefined) sessionParentCache.delete(oldest)
+    }
+    sessionParentCache.set(sessionId, parent)
+    return parent
+  }
+
+  /**
+   * True when `sessionId` is the owner session or one of its descendants (a
+   * subagent's child or grandchild session). Walks the parent chain at most 16
+   * levels and stops on a cycle.
+   */
+  async function isSessionOwnedBy(
+    sessionId: string | undefined,
+    ownerSession: string | null,
+  ): Promise<boolean> {
+    if (!sessionId || !ownerSession) return false
+    if (sessionId === ownerSession) return true
+    if (typeof transport.getSessionParent !== "function") return false
+
+    const seen = new Set<string>()
+    let current: string | null = sessionId
+    for (let depth = 0; depth < 16; depth++) {
+      if (!current || seen.has(current)) return false
+      seen.add(current)
+      const parent = await sessionParent(current)
+      if (!parent) return false
+      if (parent === ownerSession) return true
+      current = parent
+    }
+    return false
+  }
+
+  // The master is required before any probe or snapshot can reference it.
+  db.registerBox(
+    {
+      key: "local",
+      name: hostname(),
+      is_master: true,
+      transport: "local",
+      role: "master",
+      scan_roots: scanRoots,
+    },
+    now(),
+  )
+
+  /* ---------------------------------------------------------------------- */
+  /* Snapshot / subscribers                                                 */
+  /* ---------------------------------------------------------------------- */
+
+  function onChange(listener: () => void): () => void {
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  }
+
+  /** Flat owner view of one active task. */
+  function ownerView(task: TaskRow, atMs: number): TaskOwnerView {
+    const sessionId = task.owner_session
+    return {
+      task_id: task.id,
+      title: task.title,
+      kind: task.kind,
+      is_long: isLongTaskRequest({ kind: task.kind, mode: task.mode }),
+      mode: task.mode,
+      status: task.status,
+      owner_session: sessionId,
+      owner_session_title: sessionId ? (sessionTitleCache.get(sessionId) ?? null) : null,
+      idle_sec: Math.max(0, Math.floor((atMs - Math.max(task.heartbeat_at_ms, task.created_at_ms)) / 1000)),
+      hung: task.hung_since_ms != null,
+      hung_reason: task.hung_reason,
+    }
+  }
+
+  /**
+   * The newest poll timestamp any broker generation on this database wrote.
+   * A hot reload replaces the broker but never the shared SQLite file, so a
+   * Location whose in-memory clock is frozen still reports real progress.
+   */
+  function effectiveLastPollAt(): number | null {
+    let persisted: number | null = null
+    try {
+      const raw = db.getMeta("last_poll_at_ms")
+      if (raw !== null && raw.trim().length > 0) {
+        const parsed = Number(raw)
+        if (Number.isFinite(parsed)) persisted = parsed
+      }
+    } catch {
+      persisted = null
+    }
+    if (lastPollAtMs === null) return persisted
+    if (persisted === null) return lastPollAtMs
+    return Math.max(lastPollAtMs, persisted)
+  }
+
+  /** One owner view: boxes with flat status/claims, the wait queue and free capacity. */
+  function snapshot(historyLimit?: number): FleetSnapshot {
+    const atMs = now()
+    // Reporting the option instead of the timer is how a stopped poller used to
+    // look alive: only armed timers on a started, non-stopped broker count.
+    const livePolling = poll && started && !stopped && timers.length > 0
+    const effectiveLastPoll = effectiveLastPollAt()
+    const pollAgeMs = effectiveLastPoll != null ? Math.max(0, atMs - effectiveLastPoll) : null
+    let pollStalled = false
+    let pollStallReason: string | null = null
+    if (poll) {
+      if (!livePolling) {
+        pollStalled = true
+        pollStallReason = "poll timer stopped"
+      } else if (effectiveLastPoll != null && atMs - effectiveLastPoll > POLL_STALL_AFTER_MS) {
+        pollStalled = true
+        pollStallReason = "last poll " + Math.round((atMs - effectiveLastPoll) / 1000) + "s ago"
+      } else if (
+        effectiveLastPoll == null &&
+        startedAtMs != null &&
+        atMs - startedAtMs > POLL_STALL_AFTER_MS
+      ) {
+        pollStalled = true
+        pollStallReason = "no completed poll since start"
+      }
+    }
+    const base = db.getSnapshot({
+      serverHostname,
+      polling: livePolling,
+      lastPollAtMs: effectiveLastPoll,
+      intervalMs: TIER_A_INTERVAL_MS,
+      historyLimit,
+      nowMs: atMs,
+    })
+    const boxes = base.boxes.map((box) => {
+      const latest = box.latest
+      return {
+        ...box,
+        connection: box.connection ?? box.transport,
+        load: latest?.load1 ?? null,
+        free_ram_mb: latest?.mem_avail != null ? Math.round(latest.mem_avail / (1024 * 1024)) : null,
+        claims: box.active_tasks.map((task) => ownerView(task, atMs)),
+      }
+    })
+    return {
+      ...base,
+      boxes,
+      wait_queue: listWaitQueue(),
+      reserved_free_boxes: reservedFreeBoxes,
+      free_workers: countFreeWorkers(db.listCandidates(), {}, atMs),
+      poll_age_ms: pollAgeMs,
+      poll_stalled: pollStalled,
+      poll_stall_reason: pollStallReason,
+    }
+  }
+
+  /** Resolve any session titles the cache lacks, bounded so a slow server never stalls a list. */
+  async function refreshSessionTitles(sessionIds: Iterable<string>): Promise<void> {
+    if (typeof transport.getSessionTitle !== "function") return
+    const missing: string[] = []
+    const seen = new Set<string>()
+    for (const id of sessionIds) {
+      if (!id || seen.has(id) || sessionTitleCache.has(id)) continue
+      seen.add(id)
+      missing.push(id)
+    }
+    await Promise.allSettled(
+      missing.map(async (id) => {
+        let title: string | null = null
+        try {
+          title = await transport.getSessionTitle!(id)
+        } catch {
+          title = null
+        }
+        if (sessionTitleCache.size >= SESSION_TITLE_CACHE_MAX) {
+          const oldest = sessionTitleCache.keys().next().value
+          if (oldest !== undefined) sessionTitleCache.delete(oldest)
+        }
+        sessionTitleCache.set(id, title)
+      }),
+    )
+  }
+
+  async function waitWithTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      await Promise.race([
+        promise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, ms)
+          ;(timer as { unref?: () => void }).unref?.()
+        }),
+      ])
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  }
+
+  async function snapshotWithTitles(historyLimit?: number): Promise<FleetSnapshot> {
+    try {
+      const ids = new Set<string>()
+      for (const task of db.listTasks({ activeOnly: true })) {
+        if (task.owner_session) ids.add(task.owner_session)
+      }
+      for (const waiter of waiters) {
+        if (waiter.sessionId) ids.add(waiter.sessionId)
+      }
+      if (ids.size > 0) await waitWithTimeout(refreshSessionTitles(ids), SNAPSHOT_TITLE_TIMEOUT_MS)
+    } catch {
+      // Titles are cosmetic: boxes.list must never fail on a slow server.
+    }
+    return snapshot(historyLimit)
+  }
+
+  function getSnapshot(historyLimit?: number): FleetSnapshot {
+    return snapshot(historyLimit)
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Registration                                                           */
+  /* ---------------------------------------------------------------------- */
+
+  function register(input: RegisterBoxInput): BoxRow {
+    const box = db.registerBox(input, now())
+    emit()
+    drainWaitQueue()
+    return box
+  }
+
+  function remove(key: string): boolean {
+    const removed = db.removeBox(key)
+    if (removed) emit()
+    return removed
+  }
+
+  function setState(key: string, state: BoxState): BoxRow | null {
+    const box = db.setBoxState(key, state, now())
+    if (box) emit()
+    // Re-activating a worker that still owes cleanup: sweep it in the
+    // background rather than leaving it stuck behind the needs_clean gate.
+    if (box && state === "active" && box.needs_clean === 1 && isOnline(box, now())) {
+      void cleanExpiredBox(box).catch(() => {})
+    }
+    if (box && state === "active") drainWaitQueue()
+    return box
+  }
+
+  function importBoxesFile(filePath: string): number {
+    let count = 0
+    for (const input of parseBoxesFile(filePath)) {
+      try {
+        db.registerBox(input, now())
+        count += 1
+      } catch {
+        // One malformed entry must not block the rest of the file.
+      }
+    }
+    if (count > 0) emit()
+    return count
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Tier A / Tier B probes                                                 */
+  /* ---------------------------------------------------------------------- */
+
+  function recordProbe(box: BoxRow, result: TierAResult, atMs: number): void {
+    let cpuPct: number | null = result.cpuPercent ?? null
+
+    // Linux reports cumulative ticks; derive busy% from the per-box baseline.
+    if (result.cpuActive !== undefined && result.cpuTotal !== undefined) {
+      const current: TickBaseline = { at: atMs, active: result.cpuActive, total: result.cpuTotal }
+      const measured = cpuPercent(tickBaselines.get(box.key), current)
+      tickBaselines.set(box.key, current)
+      if (measured !== undefined) cpuPct = measured
+    }
+
+    db.insertLoadSample({
+      box_id: box.id,
+      at_ms: atMs,
+      load1: result.load1 ?? null,
+      load5: result.load5 ?? null,
+      load15: result.load15 ?? null,
+      cpu_pct: cpuPct,
+      mem_used: result.memUsed ?? null,
+      mem_avail: result.memAvail ?? null,
+      mem_total: result.memTotal ?? null,
+      pressure: result.pressure ?? null,
+      psi_some: result.psiSome ?? null,
+      psi_full: result.psiFull ?? null,
+      disk_free: result.diskFree ?? null,
+      disk_total: result.diskTotal ?? null,
+      ext_claims: result.extClaims ?? 0,
+    })
+
+    db.updateBoxDiscovery(
+      box.key,
+      {
+        cores: result.cores,
+        ram_bytes: result.memTotal,
+        disk_bytes: result.diskTotal,
+        boot_id: result.bootId,
+        machine_uid: result.machineUid,
+        home_dir: result.homeDir,
+        os: result.os,
+        arch: result.arch,
+      },
+      atMs,
+    )
+  }
+
+  function shouldScanRepos(box: BoxRow, repos: boolean | undefined, atMs: number): boolean {
+    if (repos === true) return true
+    if (box.last_repo_scan_ms === null) return true
+    return atMs - box.last_repo_scan_ms >= TIER_B_INTERVAL_MS
+  }
+
+  function refreshRepos(boxKey: string, targetPath?: string): Promise<number> {
+    // Two scans of the same box would both replace/upsert the same inventory.
+    // Returning the running promise makes callers (release, manual refresh)
+    // wait for the real result instead of getting an immediate 0.
+    const running = inFlightB.get(boxKey)
+    if (running) return running
+
+    const box = db.getBox(boxKey)
+    if (!box) return Promise.reject(new Error("Unknown box " + boxKey))
+
+    const scan = runRepoScan(box, targetPath)
+    inFlightB.set(boxKey, scan)
+    const clear = (): void => {
+      if (inFlightB.get(boxKey) === scan) inFlightB.delete(boxKey)
+    }
+    void scan.then(clear, clear)
+    return scan
+  }
+
+  async function runRepoScan(box: BoxRow, targetPath?: string): Promise<number> {
+    const output = await transport.runOnBox(box, buildTierBScript(box.scan_roots, targetPath), { timeoutMs: targetPath ? 15_000 : 60_000 })
+    const entries = parseTierB(output)
+    const atMs = now()
+
+    if (targetPath) {
+      for (const entry of entries) {
+        db.upsertCheckout({
+          box_id: box.id,
+          path: entry.path,
+          common_git_dir: entry.common_git_dir,
+          repo_slug: entry.repo_slug,
+          remote_url: entry.remote_url,
+          branch: entry.branch,
+          head_sha: entry.head_sha,
+          dirty: entry.dirty,
+          dirty_count: entry.dirty_count,
+          is_worktree: entry.is_worktree,
+          owner_session: null,
+          checked_at_ms: atMs,
+        })
+      }
+    } else {
+      db.replaceBoxCheckouts(
+        box.id,
+        entries.map((entry) => ({
+          path: entry.path,
+          common_git_dir: entry.common_git_dir,
+          repo_slug: entry.repo_slug,
+          remote_url: entry.remote_url,
+          branch: entry.branch,
+          head_sha: entry.head_sha,
+          dirty: entry.dirty,
+          dirty_count: entry.dirty_count,
+          is_worktree: entry.is_worktree,
+          owner_session: null,
+          checked_at_ms: atMs,
+        })),
+        atMs,
+        gcInFlight.get(box.id),
+      )
+    }
+
+    emit()
+    return entries.length
+  }
+
+  async function refresh(opts: {
+    boxKey?: string
+    repos?: boolean
+    targetPath?: string
+  } = {}): Promise<{ probed: number; errors: number }> {
+    const atMs = now()
+
+    // Paired machines are discovered from the OpenCode server, then only the
+    // online ones are ever contacted (offline/unpaired stay registered but idle).
+    let onlinePaired: Set<string> | null = null
+    if (opts.boxKey === undefined) {
+      try {
+        const machines = await transport.listPairedMachines()
+        onlinePaired = new Set<string>()
+        for (const machine of machines) {
+          const status = machine.status
+          // Leave name/os/arch untouched here: re-discovery must never clear
+          // what a previous probe learned or overwrite a user's custom name.
+          db.registerBox(
+            {
+              key: machine.id,
+              transport: "paired",
+              address: machine.id,
+            },
+            atMs,
+          )
+          // RegisterBoxInput carries no connection fields; discovery owns them.
+          const discovery: {
+            os?: string
+            arch?: string
+            worker_version?: string
+            connection_type: string | null
+            connection_path: string | null
+            connection_rtt_ms: number | null
+          } = {
+            connection_type: status.connection?.type ?? null,
+            connection_path: status.connection?.route?.path ?? null,
+            connection_rtt_ms: status.connection?.route?.rtt ?? null,
+          }
+          if (status.type === "online") {
+            if (status.os !== undefined && status.os !== null) discovery.os = status.os
+            if (status.arch !== undefined && status.arch !== null) discovery.arch = status.arch
+            if (status.version !== undefined && status.version !== null) discovery.worker_version = status.version
+            onlinePaired.add(machine.id)
+          }
+          db.updateBoxDiscovery(machine.id, discovery, atMs)
+        }
+      } catch {
+        onlinePaired = new Set<string>()
+      }
+    }
+
+    // One server-info lookup updates the master's display name for snapshots.
+    try {
+      const info = await transport.getServerInfo()
+      if (info && typeof info.hostname === "string" && info.hostname.length > 0) {
+        serverHostname = info.hostname
+        db.updateBoxDiscovery("local", { name: info.hostname }, atMs)
+      }
+    } catch {
+      // Server info is cosmetic; a failure must not stop the probe pass.
+    }
+
+    const boxes = db.listBoxes().filter((box) => opts.boxKey === undefined || box.key === opts.boxKey)
+    const targets = boxes.filter((box) => {
+      if (box.state === "disabled" || box.state === "retired") return false
+      if (box.transport === "local") return true
+      if (box.transport === "paired") {
+        // A direct boxKey refresh is an explicit request even without discovery.
+        return onlinePaired === null ? box.state === "active" : onlinePaired.has(box.key)
+      }
+      return box.state === "active"
+    })
+
+    let probed = 0
+    let errors = 0
+    const machineUids: Array<{ boxKey: string; machineUid: string }> = []
+
+    const runBoxProbe = async (box: BoxRow, ac: AbortController): Promise<void> => {
+      probed += 1
+      try {
+        const output = await transport.runOnBox(box, TIER_A_SCRIPT, { signal: ac.signal })
+        const result = parseTierA(output)
+        // A probe that returns nothing at all is a failure, not a healthy box
+        // with a 0.00 load: record it so the snapshot shows the real error.
+        if (!result.os && result.load1 === undefined) throw new Error("Empty Tier A probe output")
+        recordProbe(box, result, atMs)
+        if (result.machineUid) machineUids.push({ boxKey: box.key, machineUid: result.machineUid })
+
+        // Low disk pressure kicks off a GC in the background; Tier A never waits on it.
+        const freshBox = db.getBox(box.key) ?? box
+        if (
+          result.diskFree != null &&
+          result.diskFree < GC_LOW_DISK_BYTES &&
+          isGcEnabled(freshBox) &&
+          atMs - (lastPressureGcMs.get(freshBox.id) ?? 0) >= GC_PRESSURE_COOLDOWN_MS
+        ) {
+          lastPressureGcMs.set(freshBox.id, atMs)
+          void clean({ box: freshBox.key, dry_run: false, low_disk: true }).catch(() => {})
+        }
+
+        // Tier B runs right after this box's Tier A, so boxes still scan in
+        // parallel while one slow checkout scan never delays the others. A
+        // periodic tick (no explicit `repos`) never waits on a checkout scan:
+        // a slow git walk must not hold this box in `inFlightA`.
+        if (shouldScanRepos(box, opts.repos, atMs)) {
+          if (opts.repos === undefined) {
+            void refreshRepos(box.key, opts.targetPath).catch(() => {
+              // The next tick retries; a scan failure is not a probe failure.
+            })
+          } else {
+            try {
+              await refreshRepos(box.key, opts.targetPath)
+            } catch (error) {
+              errors += 1
+              db.updateBoxDiscovery(box.key, { last_error: errorMessage(error) }, atMs)
+            }
+          }
+        }
+      } catch (error) {
+        // An evicted probe was already reported by the refresh that evicted it;
+        // its abort rejection must not overwrite that reason.
+        if (ac.signal.aborted) return
+        errors += 1
+        db.updateBoxDiscovery(box.key, { last_error: errorMessage(error) }, atMs)
+      }
+    }
+
+    // allSettled, not all: one box whose probe throws must never freeze the
+    // poll timestamp for the whole fleet (that is how the poller silently died).
+    await Promise.allSettled(
+      targets.map(async (box) => {
+        const running = inFlightA.get(box.key)
+        if (running) {
+          const since = inFlightASince.get(box.key) ?? atMs
+          if (atMs - since < POLL_STALL_AFTER_MS) {
+            // A concurrent refresh is already probing this box; wait for it
+            // instead of starting a second probe or counting it twice.
+            await running
+            return
+          }
+          // The probe has been in flight for three ticks: abort it, drop it
+          // from the dedupe map and start a fresh one, so a transport that
+          // never answers cannot wedge this box (and every later tick) forever.
+          try {
+            inFlightAAbort.get(box.key)?.abort()
+          } catch {
+            // An already-aborted controller is harmless.
+          }
+          inFlightA.delete(box.key)
+          inFlightASince.delete(box.key)
+          inFlightAAbort.delete(box.key)
+          try {
+            db.updateBoxDiscovery(box.key, { last_error: STALLED_PROBE_ERROR }, atMs)
+          } catch {
+            // Recording the eviction is best effort; the fresh probe still runs.
+          }
+        }
+
+        const ac = new AbortController()
+        inFlightASince.set(box.key, atMs)
+        inFlightAAbort.set(box.key, ac)
+        const probe = runBoxProbe(box, ac)
+        inFlightA.set(box.key, probe)
+        const clear = (): void => {
+          // Identity check: an evicted probe finishing late must not clear the
+          // maps now owned by a fresh probe for the same box.
+          if (inFlightA.get(box.key) === probe) {
+            inFlightA.delete(box.key)
+            inFlightASince.delete(box.key)
+            inFlightAAbort.delete(box.key)
+          }
+        }
+        void probe.then(clear, clear)
+        await probe
+      }),
+    )
+
+    // A clone/linked box reports the master's machine id: flag it so the UI
+    // explains why it is not real capacity. Done after all probes so the
+    // master's uid is known regardless of completion order.
+    const masterUid = db.getBox("local")?.machine_uid ?? null
+    if (masterUid) {
+      for (const entry of machineUids) {
+        if (entry.boxKey === "local") continue
+        if (entry.machineUid === masterUid) {
+          db.updateBoxDiscovery(entry.boxKey, { last_error: "same machine as master" }, atMs)
+        }
+      }
+    }
+
+    lastPollAtMs = now()
+    // Persist across broker generations: a hot reload must not reset liveness,
+    // and older Locations read this value through their live broker proxy.
+    try {
+      db.setMeta("last_poll_at_ms", String(lastPollAtMs), lastPollAtMs)
+    } catch {
+      // A meta write failure must not fail the poll pass.
+    }
+    // Tier A probes just landed: a box that comes back online can serve waiters.
+    drainWaitQueue()
+    if (probed > 0 || errors > 0) emit()
+    return { probed, errors }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Managed worktree GC                                                    */
+  /* ---------------------------------------------------------------------- */
+
+  async function cleanBox(box: BoxRow, request: CleanRequest, dryRun: boolean): Promise<CleanBoxResult> {
+    const explicitlyNamed = request.box !== undefined && request.box === box.key
+    const master = isMasterBox(box)
+    if (master || (!explicitlyNamed && !isGcEnabled(box))) {
+      return {
+        box_key: box.key,
+        skipped_box: master ? "master box" : "gc disabled (os=" + (box.os ?? "unknown") + ")",
+        dry_run: dryRun,
+        removed: 0,
+        caches_evicted: false,
+        bytes_reclaimed: null,
+        disk_free_before: null,
+        disk_free_after: null,
+        items: [],
+      }
+    }
+
+    const root = box.scan_roots[0] ?? "~/projects"
+    const scanOutput = await transport.runOnBox(box, buildWorktreeListScript(root), { timeoutMs: 30_000 })
+    const scanned = parseWorktreeList(scanOutput)
+    const diskFreeBytes = scanned.diskFreeBytes
+
+    const checkoutsByPath = new Map<string, CheckoutRow>()
+    for (const checkout of db.listCheckouts({ boxKey: box.key })) checkoutsByPath.set(checkout.path, checkout)
+
+    const plan = planBoxClean({
+      wtRoot: scanned.wtRoot,
+      entries: scanned.entries,
+      checkoutsByPath,
+      activeLockedPaths: db.getActiveLockedPaths(box.id),
+      activeTaskIds: db.getActiveTaskIds(box.id),
+      taskMetaByPath: db.getLastTaskMetaForPaths(box.id),
+      diskFreeBytes,
+      nowMs: now(),
+      repoFilter: request.repo,
+      olderThanMs: request.older_than_hours != null ? request.older_than_hours * 3_600_000 : undefined,
+      force: request.force,
+      lowDisk: request.low_disk,
+    })
+
+    if (dryRun) {
+      return {
+        box_key: box.key,
+        dry_run: true,
+        removed: 0,
+        caches_evicted: false,
+        bytes_reclaimed: null,
+        disk_free_before: diskFreeBytes,
+        disk_free_after: diskFreeBytes,
+        items: plan.items,
+      }
+    }
+
+    const evictCaches = Boolean(
+      request.low_disk && diskFreeBytes != null && diskFreeBytes < GC_CACHE_EVICT_BYTES,
+    )
+    if (plan.toRemove.length === 0 && !evictCaches) {
+      // Only clear needs_clean after sweeping any expired task slices, proxies
+      // and unlabelled containers — never before the process/cgroup sweep runs.
+      if (box.needs_clean === 1) {
+        await cleanExpiredBox(box)
+      }
+      return {
+        box_key: box.key,
+        dry_run: false,
+        removed: 0,
+        caches_evicted: false,
+        bytes_reclaimed: null,
+        disk_free_before: diskFreeBytes,
+        disk_free_after: diskFreeBytes,
+        items: plan.items,
+      }
+    }
+
+    const paths = plan.toRemove.map((entry) => entry.path)
+    const inFlight = gcInFlight.get(box.id) ?? new Set<string>()
+    gcInFlight.set(box.id, inFlight)
+
+    // Remove inventory rows before touching the disk: a Tier B scan racing the
+    // delete must not resurrect a checkout that is about to disappear.
+    for (const checkoutPath of paths) {
+      inFlight.add(checkoutPath)
+      db.deleteCheckout(box.id, checkoutPath)
+    }
+
+    try {
+      const removeOutput = await transport.runOnBox(
+        box,
+        buildWorktreeRemoveScript(root, paths, plan.commonDirs, { evictCaches }),
+        { timeoutMs: 60_000 },
+      )
+      let parsed = parseWorktreeRemoveOutput(removeOutput)
+      let cachesEvicted = parsed.cachesEvicted
+      let diskAfter = parsed.diskFreeAfter
+
+      if (request.low_disk && diskAfter != null && diskAfter < GC_CACHE_EVICT_BYTES && !cachesEvicted) {
+        const evictOutput = await transport.runOnBox(
+          box,
+          buildWorktreeRemoveScript(root, [], [], { evictCaches: true }),
+          { timeoutMs: 60_000 },
+        )
+        const evicted = parseWorktreeRemoveOutput(evictOutput)
+        cachesEvicted = cachesEvicted || evicted.cachesEvicted
+        diskAfter = evicted.diskFreeAfter ?? diskAfter
+        parsed = {
+          removed: parsed.removed,
+          skippedProc: [...parsed.skippedProc, ...evicted.skippedProc],
+          cachesEvicted,
+          diskFreeBefore: parsed.diskFreeBefore,
+          diskFreeAfter: diskAfter,
+          bytesReclaimed: null,
+        }
+      }
+
+      const removed = new Set(parsed.removed)
+      const skipped = new Set(parsed.skippedProc)
+      const items = plan.items.map((item) => {
+        if (item.action !== "remove") return item
+        if (removed.has(item.path)) return { ...item, action: "removed" as const }
+        if (skipped.has(item.path)) return { ...item, action: "skip" as const, reason: "active_process" as const }
+        return item
+      })
+      const bytesReclaimed =
+        parsed.diskFreeBefore != null && diskAfter != null
+          ? Math.max(0, diskAfter - parsed.diskFreeBefore)
+          : null
+
+      // Only clear needs_clean after sweeping any expired task slices, proxies
+      // and unlabelled containers — worktree GC alone does not kill processes.
+      if (box.needs_clean === 1) {
+        await cleanExpiredBox(box)
+      }
+
+      return {
+        box_key: box.key,
+        dry_run: false,
+        removed: parsed.removed.length,
+        caches_evicted: cachesEvicted,
+        bytes_reclaimed: bytesReclaimed,
+        disk_free_before: parsed.diskFreeBefore,
+        disk_free_after: diskAfter,
+        items,
+      }
+    } finally {
+      for (const checkoutPath of paths) inFlight.delete(checkoutPath)
+      if (inFlight.size === 0) gcInFlight.delete(box.id)
+      emit()
+    }
+  }
+
+  async function clean(request: CleanRequest = {}): Promise<CleanResult> {
+    const dryRun = request.dry_run !== false
+    const targets =
+      request.box !== undefined
+        ? (() => {
+            const box = db.getBox(String(request.box))
+            return box ? [box] : []
+          })()
+        : db.listBoxes()
+
+    const boxes: CleanBoxResult[] = []
+    for (const box of targets) {
+      try {
+        boxes.push(await cleanBox(box, request, dryRun))
+      } catch (error) {
+        boxes.push({
+          box_key: box.key,
+          dry_run: dryRun,
+          removed: 0,
+          caches_evicted: false,
+          bytes_reclaimed: null,
+          disk_free_before: null,
+          disk_free_after: null,
+          items: [],
+          error: errorMessage(error),
+        })
+      }
+    }
+
+    // With no leases, a Linux worker should be holding nothing at all. Sweep
+    // stray task slices, labeled containers and proxy sockets best-effort.
+    if (!dryRun) {
+      for (const box of targets) {
+        if (isMasterBox(box)) continue
+        if ((box.os ?? "").toLowerCase() !== "linux") continue
+        if (db.getActiveTaskIds(box.id).size > 0) continue
+        try {
+          await transport.runOnBox(box, buildIdleBoxSweepScript(), { timeoutMs: 15_000 })
+        } catch {
+          // A best-effort sweep must never fail the clean pass.
+        }
+      }
+    }
+
+    let totalRemoved = 0
+    let totalBytes = 0
+    for (const box of boxes) {
+      totalRemoved += box.removed
+      if (box.bytes_reclaimed != null && box.bytes_reclaimed > 0) totalBytes += box.bytes_reclaimed
+    }
+    return { dry_run: dryRun, total_removed: totalRemoved, total_bytes_reclaimed: totalBytes, boxes }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Placement                                                              */
+  /* ---------------------------------------------------------------------- */
+
+  function pick(request: PickRequest): PickResult {
+    const atMs = request.now_ms ?? now()
+    let claimed = false
+
+    const result = db.withImmediateTransaction<PickResult>(() => {
+      // Expired leases are never freed here: only reapTasks() may expire a
+      // claim, and only after it checks the box for a live process. Expiring
+      // blind would let a second task clobber a still-running one (worker-8).
+      if (request.claim_key) {
+        const existing = db.getTaskByClaimKey(request.claim_key)
+        const live = existing !== null && (existing.status === "claimed" || existing.status === "running")
+        // A pinned retry only matches the live claim on that exact box. A
+        // finished claim, or one on another box, is a new claim (db.claimTask
+        // frees the stale key inside this transaction).
+        const boxMatches = !request.box || existing?.box_key === request.box
+        if (existing && live && boxMatches) {
+          return {
+            ok: true,
+            box: existing.box_key,
+            selected: null,
+            task: existing,
+            existing_claim: true,
+            reason: "existing claim for claim_key",
+            ranked: [],
+            excluded: [],
+          }
+        }
+      }
+
+      const candidates = db.listCandidates().map((candidate) => {
+        const deleting = gcInFlight.get(candidate.box.id)
+        if (!deleting || deleting.size === 0) return candidate
+        // A worktree being deleted must never be ranked as reusable.
+        return { ...candidate, checkouts: candidate.checkouts.filter((checkout) => !deleting.has(checkout.path)) }
+      })
+      const { ranked, excluded } = rankBoxes(candidates, {
+        ...request,
+        reserved_free_boxes: request.reserved_free_boxes ?? reservedFreeBoxes,
+        now_ms: atMs,
+      })
+
+      if (ranked.length === 0) {
+        return {
+          ok: false,
+          box: null,
+          selected: null,
+          task: null,
+          reason: buildNoBoxReason(excluded),
+          ranked: [],
+          excluded,
+        }
+      }
+
+      // ranked[0] is the best worker even when every worker is busy
+      // (admissible=false); the master can never appear here.
+      const winner = ranked[0]
+
+      if (request.dry_run) {
+        return {
+          ok: true,
+          box: winner.box_key,
+          selected: winner,
+          task: null,
+          reason: winner.summary,
+          ranked,
+          excluded,
+        }
+      }
+
+      const mode = request.mode ?? "exclusive"
+      const repos = request.repos ?? []
+      const taskId = nextId("tsk")
+      const winnerBox = db.getBoxById(winner.box_id)
+      // Tier B checkout paths are canonical (absolute); expand the scan root
+      // the same way so a planned worktree path is real, not a literal "~/".
+      const homeDir = winnerBox?.home_dir ?? deriveHomeDir(winner.repo_matches)
+      const root = expandHomePath(winnerBox?.scan_roots[0] ?? "~/projects", homeDir)
+      const assignedPaths: Array<string | null> = winner.repo_matches.map((match) => {
+        if (!match.needs_worktree) return match.checkout_path
+        return managedWorktreePath(root, normalizeRepoSlug(match.repo), taskId)
+      })
+      const claim = db.claimTask({
+        id: taskId,
+        boxId: winner.box_id,
+        title: request.title || "task",
+        kind: request.kind ?? null,
+        ownerSession: request.caller_session ?? null,
+        ownerAgent: request.caller_agent ?? null,
+        mode,
+        estRamBytes: Math.round((request.est_ram_mb ?? 0) * 1024 * 1024),
+        estCores: request.est_cores ?? (mode === "readonly" ? 0.25 : 1),
+        graceSec: request.grace_sec ?? DEFAULT_GRACE_SEC,
+        claimKey: request.claim_key ?? null,
+        repos: winner.repo_matches.map((match, idx) => ({
+          repoSlug: match.repo,
+          checkoutPath: assignedPaths[idx],
+          targetCommit: repos[idx]?.commit ?? null,
+          targetBranch: repos[idx]?.branch ?? null,
+          mode: repos[idx]?.mode ?? mode,
+        })),
+        nowMs: atMs,
+      })
+
+      claimed = !claim.existing
+      // The lease that SQLite committed is authoritative, not the ranking that
+      // proposed it. A retry can return an existing live claim (possibly on a
+      // different box than `winner`), so every reported field is derived from
+      // this exact row.
+      const committed = db.getTask(claim.task.id) ?? claim.task
+      if (committed.status !== "claimed" && committed.status !== "running") {
+        throw new Error(
+          `pick committed task ${committed.id} is ${committed.status}, not a live lease`,
+        )
+      }
+      let selected: RankedBox | null
+      if (committed.box_id === winner.box_id && committed.box_key === winner.box_key) {
+        selected = {
+          ...winner,
+          box_id: committed.box_id,
+          box_key: committed.box_key,
+          repo_matches: winner.repo_matches.map((match, idx) => ({
+            ...match,
+            checkout_path: assignedPaths[idx],
+          })),
+        }
+      } else {
+        // `claim.existing` answered with a live task on another box: never
+        // report `winner`'s box as if it held that lease.
+        selected = ranked.find((row) => row.box_id === committed.box_id) ?? null
+      }
+      return {
+        ok: true,
+        box: committed.box_key,
+        selected,
+        task: committed,
+        existing_claim: claim.existing,
+        reason: winner.admissible
+          ? winner.summary
+          : "all workers busy; picked least-contended: " + winner.summary,
+        ranked,
+        excluded,
+      }
+    })
+
+    // Never notify from inside BEGIN IMMEDIATE: subscribers read the database.
+    if (claimed) emit()
+    return result
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Fair FIFO waiting queue                                                */
+  /* ---------------------------------------------------------------------- */
+
+  /** Waiters in fair order: oldest grant first, then strict enqueue order. */
+  function fairOrder(): WaitQueueWaiter[] {
+    return [...waiters].sort((a, b) => {
+      const grantedA = a.sessionId ? (lastGrantedSeq.get(a.sessionId) ?? 0) : 0
+      const grantedB = b.sessionId ? (lastGrantedSeq.get(b.sessionId) ?? 0) : 0
+      if (grantedA !== grantedB) return grantedA - grantedB
+      return a.seq - b.seq
+    })
+  }
+
+  function listWaitQueue(): readonly WaitQueueEntry[] {
+    const atMs = now()
+    return fairOrder().map((waiter, index) => {
+      const sessionId = waiter.sessionId
+      return {
+        id: waiter.id,
+        position: index + 1,
+        session_id: sessionId,
+        session_title: sessionId ? (sessionTitleCache.get(sessionId) ?? null) : null,
+        title: waiter.request.title ?? "",
+        kind: waiter.request.kind ?? null,
+        is_long: isLongTaskRequest(waiter.request),
+        mode: waiter.request.mode ?? "exclusive",
+        enqueued_at_ms: waiter.enqueuedAtMs,
+        waited_ms: Math.max(0, atMs - waiter.enqueuedAtMs),
+        deadline_ms: waiter.deadlineMs,
+      }
+    })
+  }
+
+  function settleWaiter(waiter: WaitQueueWaiter, result: PickResult): void {
+    if (waiter.settled) return
+    waiter.settled = true
+    if (waiter.timer !== null) {
+      clearTimeout(waiter.timer)
+      waiter.timer = null
+    }
+    const index = waiters.indexOf(waiter)
+    if (index >= 0) waiters.splice(index, 1)
+    waiter.resolve(result)
+  }
+
+  /**
+   * Expire overdue waiters, then grant boxes in fair order. A waiter that
+   * cannot take the current capacity (a long task over the reserve) is skipped
+   * so a short task behind it can still go: no head-of-line blocking.
+   */
+  function drainWaitQueue(): void {
+    if (waiters.length === 0) return
+    const atMs = now()
+    for (const waiter of [...waiters]) {
+      if (atMs >= waiter.deadlineMs) {
+        settleWaiter(waiter, {
+          ok: false,
+          selected: null,
+          task: null,
+          reason: "queue wait timed out after " + (atMs - waiter.enqueuedAtMs) + "ms",
+          ranked: [],
+          excluded: [],
+        })
+      }
+    }
+
+    let granted = true
+    while (granted && waiters.length > 0) {
+      granted = false
+      for (const waiter of fairOrder()) {
+        if (waiter.settled) continue
+        const result = pick(waiter.request)
+        if (!result.ok) continue
+        settleWaiter(waiter, { ...result, queued_wait_ms: Math.max(0, now() - waiter.enqueuedAtMs) })
+        grantSeq += 1
+        if (waiter.sessionId) lastGrantedSeq.set(waiter.sessionId, grantSeq)
+        granted = true
+        break
+      }
+    }
+  }
+
+  /**
+   * Pick now, or wait in the fair queue. The immediate `pick()` stays
+   * synchronous for existing callers; only a real refusal enqueues.
+   */
+  function pickOrWait(request: PickRequest, options: { signal?: AbortSignal } = {}): Promise<PickResult> {
+    const immediate = pick(request)
+    if (immediate.ok || request.dry_run) return Promise.resolve(immediate)
+
+    const waitMs = Math.min(
+      MAX_QUEUE_WAIT_MS,
+      Math.max(0, Math.floor(request.queue_wait_ms ?? (request.queue ? DEFAULT_QUEUE_WAIT_MS : 0))),
+    )
+    if (waitMs <= 0) return Promise.resolve(immediate)
+
+    const enqueuedAtMs = now()
+    return new Promise<PickResult>((resolve) => {
+      const waiter: WaitQueueWaiter = {
+        id: nextId("wait"),
+        seq: ++waitSeq,
+        request,
+        sessionId: request.caller_session ?? null,
+        enqueuedAtMs,
+        deadlineMs: enqueuedAtMs + waitMs,
+        timer: null,
+        settled: false,
+        resolve,
+      }
+      waiters.push(waiter)
+
+      // The timer is only a hint: drainWaitQueue() also checks the virtual clock
+      // so tests with a fake now() stay deterministic with no real timer firing.
+      const timer = setTimeout(() => drainWaitQueue(), waitMs)
+      ;(timer as { unref?: () => void }).unref?.()
+      waiter.timer = timer
+
+      if (options.signal) {
+        const abort = (): void => {
+          settleWaiter(waiter, {
+            ok: false,
+            selected: null,
+            task: null,
+            reason: "queue wait aborted",
+            ranked: [],
+            excluded: [],
+          })
+        }
+        if (options.signal.aborted) {
+          abort()
+          return
+        }
+        options.signal.addEventListener("abort", abort, { once: true })
+      }
+
+      // Capacity may have appeared between the first pick and enqueueing.
+      drainWaitQueue()
+    })
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Leases & shell lifecycle                                               */
+  /* ---------------------------------------------------------------------- */
+
+  function kickRepos(boxKey: string): void {
+    if (stopped) return
+    void refreshRepos(boxKey).catch(() => {
+      // A failed post-exit scan is recorded on the next regular refresh.
+    })
+  }
+
+  function release(
+    taskId: string,
+    opts: { status?: "done" | "failed" | "cancelled"; error?: string | null } = {},
+  ): TaskRow | null {
+    const atMs = now()
+    const task = db.releaseTask(taskId, { ...opts, nowMs: atMs })
+    if (!task) return null
+    // Rule 6: every lease end flags the box and sweeps the task's slice,
+    // containers and proxy socket — a clean exit gets no exception. The flag is
+    // set synchronously before this returns; the kill script runs in parallel
+    // and clears it once the box is safe to pick again.
+    const box = db.getBoxById(task.box_id)
+    if (box && !isMasterBox(box)) {
+      db.markBoxNeedsClean(box.id, "release cleanup " + task.id, atMs)
+      void startCleanup(box, task.id)
+    }
+    // A released lease no longer tracks shells: a late exit must never revive
+    // it. A still-running shell goes back to the unattached pool so that, if
+    // the same session picks this box again while it lives, reapTasks() can
+    // adopt it as live work (docs/leases.md).
+    for (const [shellId, entry] of [...runningShells]) {
+      if (entry.taskId !== taskId) continue
+      runningShells.delete(shellId)
+      if (entry.sessionId === null) continue
+      unattachedShells.set(shellId, {
+        id: entry.id,
+        boxKey: entry.boxKey,
+        sessionId: entry.sessionId,
+        startedAtMs: entry.startedAtMs,
+      })
+      if (unattachedShells.size > 500) {
+        const oldest = unattachedShells.keys().next().value
+        if (oldest) unattachedShells.delete(oldest)
+      }
+    }
+    drainWaitQueue()
+    emit()
+    kickRepos(task.box_key)
+    return task
+  }
+
+  /** Machine prefix of a shell's output file, else its cwd; "local" shells are never leased. */
+  function shellBoxKey(info: ShellEventInfo): string | undefined {
+    const key = parseBoxKey(info.file) ?? parseBoxKey(info.cwd)
+    if (!key || key === "local") return undefined
+    return key
+  }
+
+  /** Remember a started shell under the manual task whose session owns it. */
+  function attachRunningShell(
+    taskId: string,
+    shellId: string,
+    boxKey: string,
+    sessionId: string | null,
+    startedAtMs: number,
+    adopted = false,
+  ): void {
+    // The task may have been released while a lineage lookup was in flight.
+    const task = db.getTask(taskId)
+    if (!task || (task.status !== "claimed" && task.status !== "running")) return
+    unattachedShells.delete(shellId)
+    runningShells.set(shellId, { id: shellId, boxKey, sessionId, taskId, startedAtMs, adopted })
+    db.recordShellStart(taskId, startedAtMs)
+    emit()
+  }
+
+  /**
+   * Wrap a plain shell command in the active manual lease's task scope when
+   * `sessionId` (or a session it descends from) owns that lease on `boxKey`.
+   *
+   * Only Linux boxes can scope a command (systemd user slice + Docker proxy);
+   * elsewhere, and when nothing matches or the command is already tagged, the
+   * command is returned untouched.
+   */
+  async function wrapShellCommandForSession(
+    boxKey: string,
+    sessionId: string | undefined,
+    command: string,
+  ): Promise<string> {
+    if (typeof command !== "string" || command.length === 0) return command
+    if (command.includes("OPENCODE_TASK_ID=")) return command
+    const box = db.getBox(boxKey)
+    if (!box || isMasterBox(box)) return command
+    if ((box.os ?? "").toLowerCase() !== "linux") return command
+
+    const tasks = db
+      .listTasks({ boxKey, activeOnly: true })
+      .filter((task) => task.shell_id === null)
+    let match: TaskRow | null = null
+    // The common case is the picking session itself; only then walk lineage.
+    for (const task of tasks) {
+      if (sessionId && task.owner_session === sessionId) {
+        match = task
+        break
+      }
+    }
+    if (!match) {
+      for (const task of tasks) {
+        if (await isSessionOwnedBy(sessionId, task.owner_session)) {
+          match = task
+          break
+        }
+      }
+    }
+    if (!match) return command
+    return wrapCommandInTaskScope(match.id, command, { dockerProxy: true, os: box.os })
+  }
+
+  /**
+   * A host shell event. There are no heartbeats: a shell's lifetime *is* the
+   * lease. `created` attaches the shell to a manual claim owned by the same
+   * session or one of its descendants; `exited`/`deleted` releases a
+   * `boxes.run` lease immediately and starts the grace window for a manual one.
+   */
+  function handleShellEvent(type: "created" | "exited" | "deleted", info: ShellEventInfo): void {
+    if (type === "created") {
+      if (!info.id || !info.sessionID) return
+      const boxKey = shellBoxKey(info)
+      if (!boxKey) return
+      const shellId = info.id
+      const sessionID = info.sessionID
+      const startedAtMs = now()
+      if (runningShells.has(shellId)) return
+
+      const tasks = db
+        .listTasks({ boxKey, activeOnly: true })
+        .filter((task) => task.shell_id === null)
+      // The session that picked the lease, or a descendant (subagent) session.
+      const direct = tasks.find((task) => task.owner_session === sessionID)
+      if (direct) {
+        attachRunningShell(direct.id, shellId, boxKey, sessionID, startedAtMs)
+        return
+      }
+
+      unattachedShells.set(shellId, { id: shellId, boxKey, sessionId: sessionID, startedAtMs })
+      if (unattachedShells.size > 500) {
+        const oldest = unattachedShells.keys().next().value
+        if (oldest) unattachedShells.delete(oldest)
+      }
+      for (const task of tasks) {
+        void (async () => {
+          if (!(await isSessionOwnedBy(sessionID, task.owner_session))) return
+          if (runningShells.has(shellId)) return
+          // The shell may have exited while the lineage lookup was in flight.
+          const exit = recentExits.get(shellId)
+          if (exit) {
+            db.recordShellStart(task.id, startedAtMs)
+            db.recordShellExit(task.id, exit.exitCode, exit.atMs)
+            emit()
+            return
+          }
+          attachRunningShell(task.id, shellId, boxKey, sessionID, startedAtMs)
+        })().catch(() => {
+          // A lineage failure just leaves the shell unattached.
+        })
+      }
+      return
+    }
+
+    if (!info.id) return
+    unattachedShells.delete(info.id)
+    const atMs = now()
+    const exitCode = typeof info.exitCode === "number" ? info.exitCode : null
+    const okExit =
+      type === "exited" && exitCode === 0 && info.status !== "timeout" && info.status !== "killed"
+
+    // Single-shell boxes.run leases release the moment their shell is gone.
+    const released = db.releaseTasksByShell(info.id, okExit ? "done" : "failed", atMs)
+    for (const task of released) {
+      kickRepos(task.box_key)
+      // Rule 6 also covers a bound shell that exits on its own: flag the box
+      // and sweep whatever the run daemonized before the next pick can see it.
+      const box = db.getBoxById(task.box_id)
+      if (box && !isMasterBox(box)) {
+        db.markBoxNeedsClean(box.id, "shell exit cleanup " + task.id, atMs)
+        void startCleanup(box, task.id)
+      }
+    }
+    if (released.length > 0) emit()
+
+    // A tracked manual pick keeps its lease and starts the grace window instead.
+    const tracked = runningShells.get(info.id)
+    if (tracked) {
+      runningShells.delete(info.id)
+      db.recordShellExit(tracked.taskId, okExit ? 0 : (exitCode ?? 1), atMs)
+      emit()
+    }
+
+    rememberExit(info.id, okExit ? 0 : (exitCode ?? 1), atMs)
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Run & smart reaper                                                     */
+  /* ---------------------------------------------------------------------- */
+
+  /** A box is online when its last Tier A probe is fresh and it is schedulable. */
+  function isOnline(box: BoxRow, atMs: number): boolean {
+    if (box.state === "disabled" || box.state === "retired") return false
+    if (box.last_seen_ms == null) return false
+    return atMs - box.last_seen_ms <= STALE_AFTER_MS
+  }
+
+  /** Working directory for a run: explicit, else a reusable checkout, else home. */
+  function selectWorkdir(selected: RankedBox, request: RunRequest): string {
+    if (request.workdir && request.workdir.trim().length > 0) return request.workdir
+    for (const match of selected.repo_matches) {
+      if (!match.needs_worktree && match.checkout_path) return match.checkout_path
+    }
+    return "~"
+  }
+
+  function failedRun(
+    reason: string,
+    fields: Pick<RunResult, "box" | "task_id" | "shell_id" | "workdir" | "status" | "exited" | "lease_released" | "selected">,
+  ): RunResult {
+    return {
+      ok: false,
+      ...fields,
+      exit_code: null,
+      output_tail: null,
+      reason,
+    }
+  }
+
+  /** Last RUN_OUTPUT_TAIL_BYTES of a shell's output, or null when unavailable. */
+  async function readOutputTail(shellId: string): Promise<string | null> {
+    if (typeof transport.readShellOutput !== "function") return null
+    try {
+      const probe = await transport.readShellOutput(shellId, { cursor: 0, limit: 1 })
+      const start = Math.max(0, probe.size - RUN_OUTPUT_TAIL_BYTES)
+      const page = await transport.readShellOutput(shellId, { cursor: start })
+      return start > 0 ? page.output : page.output.slice(-RUN_OUTPUT_TAIL_BYTES)
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Kill whatever an expired task left behind and clear the box's cleanup flag.
+   * A failed sweep leaves `needs_clean` set so the next reaper tick retries and
+   * the ranker keeps refusing the box.
+   */
+  async function cleanExpiredBox(box: BoxRow, taskId?: string): Promise<boolean> {
+    if (isMasterBox(box)) return false
+    // With no active lease left on the box, nothing on it belongs to a task:
+    // the sweep may also reclaim unlabelled legacy containers (opencode.keep
+    // is still exempt).
+    const sweepUnlabelled = db.getActiveTaskIds(box.id).size === 0
+    try {
+      if (taskId) {
+        await transport.runOnBox(box, buildCgroupCleanupScript(taskId, { sweepUnlabelled }), { timeoutMs: 10_000 })
+      } else {
+        // No specific task: the box still owns live work, so leave the flag.
+        if (db.getActiveTaskIds(box.id).size > 0) return false
+        // Otherwise sweep the most recent expired tasks' process trees. The
+        // kill script is a no-op for ids whose processes already exited.
+        const expired = db
+          .listTasks({ boxKey: box.key, limit: 20 })
+          .filter((task) => task.status === "expired")
+        if (expired.length === 0 && (box.os ?? "").toLowerCase() === "linux") {
+          // An idle Linux worker owes a full safety sweep, not a task kill.
+          await transport.runOnBox(box, buildIdleBoxSweepScript(), { timeoutMs: 10_000 })
+        }
+        for (const task of expired) {
+          await transport.runOnBox(box, buildCgroupCleanupScript(task.id, { sweepUnlabelled }), { timeoutMs: 10_000 })
+        }
+      }
+      db.clearBoxNeedsClean(box.id, now())
+      drainWaitQueue()
+      emit()
+      return true
+    } catch {
+      // A transient transport failure must not clear the flag.
+      return false
+    }
+  }
+
+  /** Dedupe key for one task's cleanup on one box. */
+  function cleanKey(boxKey: string, taskId: string): string {
+    return boxKey + ":" + taskId
+  }
+
+  /**
+   * Start the cleanup a finished lease owes, reusing the in-flight promise so
+   * release, shell exit, reaper and RPC callers never run the kill script twice.
+   * A failed sweep leaves `needs_clean = 1` for the reaper to retry.
+   */
+  function startCleanup(box: BoxRow, taskId: string): Promise<boolean> {
+    if (isMasterBox(box)) return Promise.resolve(false)
+    const key = cleanKey(box.key, taskId)
+    const running = cleanInFlight.get(key)
+    if (running) return running
+    const promise = cleanExpiredBox(box, taskId).finally(() => {
+      if (cleanInFlight.get(key) === promise) cleanInFlight.delete(key)
+    })
+    cleanInFlight.set(key, promise)
+    return promise
+  }
+
+  /**
+   * Await the cleanup `release()` already started (and retry once if it
+   * failed) so a short `boxes.run` returns only after the box is clean.
+   */
+  async function waitForClean(boxKey: string, taskId: string): Promise<boolean> {
+    const key = cleanKey(boxKey, taskId)
+    const running = cleanInFlight.get(key)
+    if (running) {
+      if (await running) return true
+    }
+    const box = db.getBox(boxKey)
+    if (!box || isMasterBox(box)) return false
+    return startCleanup(box, taskId)
+  }
+
+  /** Pick a worker and run `command` there, waiting briefly for short commands. */
+  async function run(request: RunRequest): Promise<RunResult> {
+    const command = typeof request.command === "string" ? request.command : ""
+    if (command.trim().length === 0) {
+      return failedRun("command is required", {
+        box: null,
+        task_id: null,
+        shell_id: null,
+        workdir: null,
+        status: null,
+        exited: false,
+        lease_released: false,
+        selected: null,
+      })
+    }
+    if (typeof transport.startShell !== "function") {
+      return failedRun("transport cannot start shells", {
+        box: null,
+        task_id: null,
+        shell_id: null,
+        workdir: null,
+        status: null,
+        exited: false,
+        lease_released: false,
+        selected: null,
+      })
+    }
+
+    const acquisition: PickRequest = {
+      ...request,
+      title: request.title || command.slice(0, 60),
+      need_paired: true,
+      dry_run: false,
+    }
+    const queued = request.queue === true || (request.queue_wait_ms ?? 0) > 0
+    const picked = queued ? await pickOrWait(acquisition) : pick(acquisition)
+
+    if (!picked.ok || !picked.task) {
+      return failedRun(picked.reason, {
+        box: null,
+        task_id: null,
+        shell_id: null,
+        workdir: null,
+        status: null,
+        exited: false,
+        lease_released: false,
+        selected: null,
+      })
+    }
+
+    const task = picked.task
+    if (picked.existing_claim) {
+      return {
+        ok: true,
+        box: task.box_key,
+        task_id: task.id,
+        shell_id: task.shell_id,
+        workdir: request.workdir ?? null,
+        status: "running",
+        exited: false,
+        exit_code: null,
+        output_tail: null,
+        lease_released: false,
+        selected: null,
+        reason: "existing claim for claim_key",
+        ...(picked.queued_wait_ms !== undefined ? { queued_wait_ms: picked.queued_wait_ms } : {}),
+      }
+    }
+
+    const selected = picked.selected
+    if (!selected) {
+      return failedRun(picked.reason, {
+        box: null,
+        task_id: task.id,
+        shell_id: null,
+        workdir: null,
+        status: null,
+        exited: false,
+        lease_released: false,
+        selected: null,
+      })
+    }
+
+    const workdir = selectWorkdir(selected, request)
+    // Run inside the task's systemd slice (with the Docker label proxy) and tag
+    // the process tree so the reaper can tell this task's processes apart.
+    // The committed task row decides the box: `selected` may be null or, for a
+    // claim_key retry, describe a box other than the one holding the lease.
+    const taskBox = db.getBox(task.box_key)
+    const taggedCmd = wrapCommandInTaskScope(task.id, command, {
+      dockerProxy: true,
+      os: taskBox?.os ?? null,
+    })
+
+    let shell: { id: string }
+    try {
+      shell = await transport.startShell(task.box_key, taggedCmd, workdir)
+    } catch (error) {
+      const msg = errorMessage(error)
+      // A failed start still ends the lease: clean the box before returning so
+      // a half-created worktree or proxy socket can never leak into a re-pick.
+      release(task.id, { status: "failed", error: msg })
+      await waitForClean(task.box_key, task.id)
+      return {
+        ok: false,
+        box: task.box_key,
+        task_id: task.id,
+        shell_id: null,
+        workdir,
+        status: "failed",
+        exited: true,
+        exit_code: null,
+        output_tail: null,
+        lease_released: true,
+        selected,
+        reason: "failed to start shell: " + msg,
+      }
+    }
+
+    // Bind the shell immediately, before the wait loop, so a crash mid-wait
+    // still leaves the reaper a shell id to check.
+    db.bindShell(task.id, shell.id, now())
+    emit()
+
+    const waitMs = Math.max(0, Math.min(MAX_RUN_WAIT_MS, Math.floor(request.wait_ms ?? DEFAULT_RUN_WAIT_MS)))
+
+    if (waitMs > 0 && typeof transport.getShell === "function") {
+      const deadline = now() + waitMs
+      let info: ShellStatusInfo | null = null
+      while (true) {
+        try {
+          info = await transport.getShell(shell.id)
+        } catch {
+          info = null
+        }
+        if (info && info.status !== "running") break
+        if (now() >= deadline) break
+        await sleep(Math.min(RUN_POLL_MS, Math.max(0, deadline - now())))
+      }
+
+      if (info && info.status !== "running") {
+        const exitCode = info.exitCode
+        const outputTail = await readOutputTail(shell.id)
+        const finalStatus = exitCode === 0 ? "done" : "failed"
+        release(task.id, {
+          status: finalStatus,
+          error: finalStatus === "failed" ? "exit " + exitCode : null,
+        })
+        // Wait for the sweep started by release(): when boxes.run returns, all
+        // daemonized children, containers and the proxy socket are already gone.
+        await waitForClean(task.box_key, task.id)
+        return {
+          ok: true,
+          box: task.box_key,
+          task_id: task.id,
+          shell_id: shell.id,
+          workdir,
+          status: finalStatus,
+          exited: true,
+          exit_code: exitCode,
+          output_tail: outputTail,
+          lease_released: true,
+          selected,
+          reason: picked.reason,
+          ...(picked.queued_wait_ms !== undefined ? { queued_wait_ms: picked.queued_wait_ms } : {}),
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      box: task.box_key,
+      task_id: task.id,
+      shell_id: shell.id,
+      workdir,
+      status: "running",
+      exited: false,
+      exit_code: null,
+      output_tail: null,
+      lease_released: false,
+      selected,
+      reason: picked.reason,
+      ...(picked.queued_wait_ms !== undefined ? { queued_wait_ms: picked.queued_wait_ms } : {}),
+    }
+  }
+
+  /** True when the box's latest sample shows almost no CPU work (a silent shell may be stuck). */
+  function boxCpuQuiet(box: BoxRow): boolean {
+    const sample = db.getLatestSample(box.id)
+    if (!sample) return false
+    if (sample.cpu_pct != null) return sample.cpu_pct < HUNG_MAX_CPU_PCT
+    if (sample.load1 != null) {
+      return sample.load1 / Math.max(1, box.cores ?? 1) < HUNG_MAX_LOAD_PER_CORE
+    }
+    return false
+  }
+
+  /** Read a shell's output size, or null when the transport cannot say. */
+  async function shellOutputSize(shellId: string, cursor: number): Promise<number | null> {
+    if (typeof transport.readShellOutput !== "function") return null
+    try {
+      const page = await transport.readShellOutput(shellId, { cursor, limit: 1 })
+      return page.size
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Ask a box whether anything still belongs to the task: true on ALIVE=1,
+   * false on ALIVE=0, null when the probe could not answer (never expire then).
+   */
+  async function probeTaskAlive(box: BoxRow, taskId: string): Promise<boolean | null> {
+    try {
+      const out = await transport.runOnBox(box, buildCgroupAliveScript(taskId), { timeoutMs: 5_000 })
+      if (out.includes("ALIVE=1")) return true
+      if (out.includes("ALIVE=0")) return false
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Smart reaper. There are no heartbeats: a lease is held by live work.
+   *
+   * - A bound `boxes.run` shell never expires while it runs.
+   * - A manual `pick` is held while any tracked shell (owner or descendant
+   *   session) runs, and for `grace_sec` after the last one exits.
+   * - Past the grace window the box's own process table decides: a tagged
+   *   `OPENCODE_TASK_ID` process keeps the lease, and a legacy lease also
+   *   checks for live `opencode-worker` children. Nothing is expired over
+   *   possibly-live work.
+   */
+  async function reapTasks(): Promise<{
+    released: number
+    expired: number
+    hung: number
+    cleaned: number
+    phantom: number
+  }> {
+    const counts = { released: 0, expired: 0, hung: 0, cleaned: 0, phantom: 0 }
+    if (reapInFlight) return counts
+    reapInFlight = true
+
+    try {
+      const atMs = now()
+      const tasks = db.listTasks({ activeOnly: true })
+
+      for (const task of tasks) {
+        const box = db.getBoxById(task.box_id)
+        if (!box) continue
+
+        // ---- Case A: a shell is bound (boxes.run).
+        if (task.shell_id) {
+          if (typeof transport.getShell !== "function") {
+            // No liveness API: never expire over a possibly live shell.
+            continue
+          }
+
+          let shell: ShellStatusInfo
+          try {
+            shell = await transport.getShell(task.shell_id)
+          } catch {
+            // Transient API failure: keep the lease.
+            continue
+          }
+
+          if (shell.status === "exited" || shell.status === "failed") {
+            release(task.id, {
+              status: shell.exitCode === 0 ? "done" : "failed",
+              error: shell.exitCode === 0 ? null : "exit " + shell.exitCode,
+            })
+            counts.released += 1
+            continue
+          }
+
+          if (shell.status === "missing") {
+            if (!isOnline(box, atMs)) continue
+            let alive: boolean | null = null
+            try {
+              const out = await transport.runOnBox(box, buildCgroupAliveScript(task.id), { timeoutMs: 5_000 })
+              if (out.includes("ALIVE=1")) alive = true
+              else if (out.includes("ALIVE=0")) alive = false
+            } catch {
+              alive = null
+            }
+            if (alive === true) {
+              // The process is still there even though the shell record is gone.
+              db.recordActivity(task.id, atMs)
+            } else if (alive === false) {
+              db.expireTask(task.id, atMs, "bound shell missing")
+              counts.expired += 1
+              if (await cleanExpiredBox(box, task.id)) counts.cleaned += 1
+            }
+            continue
+          }
+
+          // ---- Running shell: NEVER expire it, unless it is a phantom.
+          const size = await shellOutputSize(task.shell_id, task.last_output_size ?? 0)
+          if (size !== null && size > (task.last_output_size ?? 0)) {
+            db.updateTaskProgress(task.id, size, atMs)
+            db.recordActivity(task.id, atMs)
+            continue
+          }
+          const lastProgress = task.last_progress_at_ms ?? task.created_at_ms
+          if (
+            (box.os ?? "").toLowerCase() === "linux" &&
+            isOnline(box, atMs) &&
+            atMs - lastProgress >= PHANTOM_SHELL_GRACE_MS &&
+            atMs - task.created_at_ms >= PHANTOM_SHELL_GRACE_MS
+          ) {
+            const alive = await probeTaskAlive(box, task.id)
+            if (alive === false) {
+              // The API still says "running" but nothing on the box belongs to
+              // this task: a phantom shell must not pin a boxes.run lease.
+              db.expireTask(task.id, atMs, "phantom running shell (no live cgroup/process on box)")
+              counts.expired += 1
+              counts.phantom += 1
+              if (await cleanExpiredBox(box, task.id)) counts.cleaned += 1
+              continue
+            }
+          }
+          if (atMs - lastProgress >= HUNG_AFTER_MS && boxCpuQuiet(box)) {
+            // Keep the lease: a live shell must never be stolen from.
+            db.setTaskHung(task.id, "no output and low CPU for >= 15m", atMs)
+            counts.hung += 1
+          }
+          db.recordActivity(task.id, atMs)
+          continue
+        }
+
+        // ---- Case B: a manual pick with no bound shell.
+        // Cross-check every tracked shell: a missed shell.exited must not hold
+        // the lease forever.
+        for (const entry of [...runningShells.values()]) {
+          if (entry.taskId !== task.id || entry.boxKey !== task.box_key) continue
+          if (typeof transport.getShell !== "function") break
+          let shell: ShellStatusInfo
+          try {
+            shell = await transport.getShell(entry.id)
+          } catch {
+            continue
+          }
+          if (shell.status === "running") continue
+          runningShells.delete(entry.id)
+          const code = shell.status === "exited" && shell.exitCode === 0 ? 0 : (shell.exitCode ?? 1)
+          db.recordShellExit(task.id, code, atMs)
+          rememberExit(entry.id, code, atMs)
+        }
+
+        // Adopt any shell that started on this box before the lease was picked (or before async lineage settled).
+        for (const [shId, pre] of [...unattachedShells]) {
+          if (pre.boxKey !== task.box_key) continue
+          if (!(await isSessionOwnedBy(pre.sessionId, task.owner_session))) continue
+          if (typeof transport.getShell === "function") {
+            let st: ShellStatusInfo
+            try { st = await transport.getShell(shId) } catch { st = { status: "running", exitCode: null } }
+            if (st.status !== "running") {
+              unattachedShells.delete(shId)
+              continue
+            }
+          }
+          attachRunningShell(task.id, pre.id, pre.boxKey, pre.sessionId, pre.startedAtMs, true)
+        }
+        const tracked: RunningShell[] = []
+        for (const entry of [...runningShells.values()]) {
+          if (entry.boxKey !== task.box_key) continue
+          if (entry.taskId === task.id) {
+            tracked.push(entry)
+            continue
+          }
+          if (!entry.sessionId) continue
+          if (!(await isSessionOwnedBy(entry.sessionId, task.owner_session))) continue
+          if (typeof transport.getShell === "function") {
+            let st: ShellStatusInfo
+            try {
+              st = await transport.getShell(entry.id)
+            } catch {
+              st = { status: "running", exitCode: null }
+            }
+            if (st.status !== "running") {
+              runningShells.delete(entry.id)
+              const code = st.status === "exited" && st.exitCode === 0 ? 0 : (st.exitCode ?? 1)
+              db.recordShellExit(entry.taskId, code, atMs)
+              rememberExit(entry.id, code, atMs)
+              continue
+            }
+          }
+          tracked.push(entry)
+        }
+        if (tracked.length > 0) {
+          // At least one owner/descendant shell is running: HOLD the lease.
+          const first = tracked[0]
+          const size = await shellOutputSize(first.id, task.last_output_size ?? 0)
+          if (size !== null && size > (task.last_output_size ?? 0)) {
+            db.updateTaskProgress(task.id, size, atMs)
+            db.recordActivity(task.id, atMs)
+            continue
+          }
+          const lastProgress = task.last_progress_at_ms ?? task.created_at_ms
+          if (
+            (box.os ?? "").toLowerCase() === "linux" &&
+            isOnline(box, atMs) &&
+            atMs - lastProgress >= PHANTOM_SHELL_GRACE_MS &&
+            tracked.every((entry) => atMs - entry.startedAtMs >= PHANTOM_SHELL_GRACE_MS)
+          ) {
+            const alive = await probeTaskAlive(box, task.id)
+            if (alive === false) {
+              // An adopted (pre-pick) shell may still be a legacy worker child
+              // that predates OPENCODE_TASK_ID tagging: only an explicit
+              // BUSY=0 clears it.
+              const adopted = tracked.some((entry) => entry.adopted === true)
+              let busy: boolean | null = null
+              if (adopted) {
+                try {
+                  const out = await transport.runOnBox(box, buildLegacyWorkerBusyScript(), { timeoutMs: 5_000 })
+                  if (out.includes("BUSY=1")) busy = true
+                  else if (out.includes("BUSY=0")) busy = false
+                } catch {
+                  busy = null
+                }
+              }
+              if (!adopted || busy === false) {
+                // Evict the confirmed phantom immediately so it stops holding
+                // runningShells (e.g. when a sibling shell just silently exited
+                // on the same pass and bumped heartbeat_at_ms). Recording exit
+                // preserves the full between-commands grace window without
+                // releasing prematurely.
+                for (const entry of tracked) {
+                  runningShells.delete(entry.id)
+                  db.recordShellExit(task.id, 1, atMs)
+                  rememberExit(entry.id, 1, atMs)
+                }
+                counts.phantom += 1
+                continue
+              }
+            }
+          }
+          if (atMs - lastProgress >= HUNG_AFTER_MS && boxCpuQuiet(box)) {
+            db.setTaskHung(task.id, "no output and low CPU for >= 15m", atMs)
+            counts.hung += 1
+          }
+          db.recordActivity(task.id, atMs)
+          continue
+        }
+
+        // Nothing tracked is running. Old leases do not decide anything: the
+        // grace window starts when the last shell exited (or the pick landed).
+        const fresh = db.getTask(task.id) ?? task
+        const graceMs = (fresh.grace_sec ?? DEFAULT_GRACE_SEC) * 1000
+        const idleSince = Math.max(fresh.heartbeat_at_ms, fresh.created_at_ms)
+        if (atMs - idleSince < graceMs) continue
+
+        if (!isOnline(box, atMs) || isMasterBox(box)) {
+          db.expireTask(task.id, atMs, "box offline past grace")
+          counts.expired += 1
+          continue
+        }
+
+        // The box is reachable: ask its cgroup, Docker labels and process
+        // table what is still running.
+        let alive: boolean | null = null
+        try {
+          const out = await transport.runOnBox(box, buildCgroupAliveScript(task.id), { timeoutMs: 5_000 })
+          if (out.includes("ALIVE=1")) alive = true
+          else if (out.includes("ALIVE=0")) alive = false
+        } catch {
+          alive = null
+        }
+        if (alive === true) {
+          // Tagged work is still executing behind the lease.
+          db.recordActivity(task.id, atMs)
+          continue
+        }
+        if (alive === null) continue
+
+        // Legacy leases predate OPENCODE_TASK_ID/lineage tracking, so a live
+        // worker child still means a run is in flight.
+        if (fresh.grace_sec === null) {
+          let busy: boolean | null = null
+          try {
+            const out = await transport.runOnBox(box, buildLegacyWorkerBusyScript(), { timeoutMs: 5_000 })
+            if (out.includes("BUSY=1")) busy = true
+            else if (out.includes("BUSY=0")) busy = false
+          } catch {
+            busy = null
+          }
+          if (busy === true) {
+            db.recordActivity(task.id, atMs)
+            continue
+          }
+          if (busy === null) continue
+        }
+
+        // Nothing is alive behind the lease.
+        if (fresh.has_run_shell === 1) {
+          const ok = fresh.last_exit_code === 0
+          // release() already flagged the box and started the sweep; await that
+          // same promise instead of running cleanExpiredBox a second time.
+          release(task.id, {
+            status: ok ? "done" : "failed",
+            error: ok ? null : "exit " + fresh.last_exit_code,
+          })
+          counts.released += 1
+          if (await waitForClean(box.key, task.id)) counts.cleaned += 1
+        } else {
+          db.expireTask(task.id, atMs, "idle past grace with no active work")
+          counts.expired += 1
+          if (await cleanExpiredBox(box, task.id)) counts.cleaned += 1
+        }
+      }
+
+      // Retry any cleanup that an earlier sweep could not finish.
+      for (const box of db.listBoxes()) {
+        if (box.needs_clean !== 1) continue
+        if (db.getActiveTaskIds(box.id).size > 0) continue
+        if (!isOnline(box, atMs)) continue
+        // A release/shell-exit sweep may still be running for this box; its
+        // own promise clears the flag, so do not run a second kill script.
+        let sweepPending = false
+        for (const key of cleanInFlight.keys()) {
+          if (key.startsWith(box.key + ":")) {
+            sweepPending = true
+            break
+          }
+        }
+        if (sweepPending) continue
+        if (await cleanExpiredBox(box)) counts.cleaned += 1
+      }
+
+      // A reap pass can release or clean boxes; let queued waiters have them.
+      drainWaitQueue()
+    } finally {
+      reapInFlight = false
+    }
+
+    if (
+      counts.released > 0 ||
+      counts.expired > 0 ||
+      counts.hung > 0 ||
+      counts.cleaned > 0 ||
+      counts.phantom > 0
+    ) {
+      emit()
+    }
+    return counts
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Lifecycle                                                              */
+  /* ---------------------------------------------------------------------- */
+
+  function start(): void {
+    if (started) return
+    started = true
+    stopped = false
+    startedAtMs = now()
+
+    const boxesFile = opts.boxesFile ?? DEFAULT_BOXES_FILE
+    if (opts.boxesFile !== undefined || existsSync(boxesFile)) {
+      try {
+        importBoxesFile(boxesFile)
+      } catch {
+        // A bad boxes.json must not stop the server from booting.
+      }
+    }
+
+    if (!poll) return
+
+    void refresh({ repos: true }).catch(() => {})
+
+    const add = (fn: () => void, ms: number): void => {
+      const timer = setInterval(fn, ms)
+      ;(timer as { unref?: () => void }).unref?.()
+      timers.push(timer)
+    }
+
+    add(() => {
+      void refresh().catch(() => {})
+    }, TIER_A_INTERVAL_MS)
+
+    add(() => {
+      try {
+        db.pruneTelemetry(now())
+      } catch {
+        // Pruning is best effort.
+      }
+    }, PRUNE_INTERVAL_MS)
+
+    add(() => {
+      void clean({ dry_run: false }).catch(() => {})
+    }, GC_INTERVAL_MS)
+
+    add(() => {
+      void reapTasks().catch(() => {
+        // Reap again next tick.
+      })
+    }, REAPER_INTERVAL_MS)
+  }
+
+  function stop(): void {
+    stopped = true
+    started = false
+    for (const timer of timers) clearInterval(timer)
+    timers.length = 0
+    // Nobody will drain the queue after this: answer every waiter cleanly.
+    for (const waiter of [...waiters]) {
+      settleWaiter(waiter, {
+        ok: false,
+        selected: null,
+        task: null,
+        reason: "broker stopped",
+        ranked: [],
+        excluded: [],
+      })
+    }
+  }
+
+  return {
+    db,
+    transport,
+    dbPath: db.path,
+    pollEnabled: poll,
+    isPolling: () => poll && started && !stopped && timers.length > 0,
+    start,
+    stop,
+    onChange,
+    refresh,
+    refreshRepos,
+    clean,
+    pick,
+    pickOrWait,
+    listWaitQueue,
+    drainWaitQueue,
+    run,
+    reapTasks,
+    register,
+    remove,
+    setState,
+    release,
+    cleanupTask: async (boxKey: string, taskId: string) => {
+      const running = cleanInFlight.get(cleanKey(boxKey, taskId))
+      if (running) return running
+      const box = db.getBox(boxKey)
+      if (!box || isMasterBox(box)) return false
+      // The cleanup already finished (and cleared the flag): nothing left to do.
+      if (box.needs_clean !== 1) return true
+      return startCleanup(box, taskId)
+    },
+    wrapShellCommandForSession,
+    handleShellEvent,
+    snapshot,
+    snapshotWithTitles,
+    getSnapshot,
+    importBoxesFile,
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Process-global shared broker                                               */
+/* -------------------------------------------------------------------------- */
+
+/** @internal One live broker generation in the process-global registry. */
+export interface SharedEntry {
+  broker: FleetBroker
+  refs: number
+  gen?: symbol
+  /** The live proxy handed to this entry's holders (cached so its identity is stable). */
+  proxy?: FleetBroker
+}
+
+function sharedRegistry(): Map<string, SharedEntry> {
+  const globalObject = globalThis as unknown as Record<string, unknown>
+  let registry = globalObject[SHARED_REGISTRY_KEY] as Map<string, SharedEntry> | undefined
+  if (!registry) {
+    registry = new Map<string, SharedEntry>()
+    globalObject[SHARED_REGISTRY_KEY] = registry
+  }
+  return registry
+}
+
+/**
+ * One broker (and one SQLite connection) per database path, reference-counted
+ * so every OpenCode project Location can hold it and the last one closes it.
+ */
+const MODULE_GEN = Symbol("opencode-machines-broker-gen")
+
+/**
+ * @internal Test-only: the process-global registry, so a unit test can
+ * simulate a hot-reload generation swap or a disposal without a real reload.
+ */
+export function __sharedBrokerRegistryForTests(): Map<string, SharedEntry> {
+  return sharedRegistry()
+}
+
+function installSharedEntry(
+  registry: Map<string, SharedEntry>,
+  key: string,
+  opts: PluginOptions | undefined,
+): SharedEntry {
+  const broker = createBroker(opts)
+  broker.start()
+  const entry: SharedEntry = { broker, refs: 0, gen: MODULE_GEN }
+  registry.set(key, entry)
+  return entry
+}
+
+/**
+ * A broker handle that always forwards to whatever broker the registry holds
+ * for its database path. A hot reload replaces the entry (and stops the old
+ * broker), but every Location keeps its handle; without forwarding they would
+ * all keep talking to the stopped generation and look frozen while another
+ * process kept polling the shared SQLite file. When the registry entry is gone
+ * (a newer Location disposed and closed it) an active holder lazily revives a
+ * fresh generation instead of being stranded with a dead poller.
+ */
+function createLiveBrokerProxy(current: () => FleetBroker): FleetBroker {
+  return new Proxy({} as FleetBroker, {
+    get(_target, property) {
+      const broker = current()
+      const value = Reflect.get(broker as object, property, broker)
+      // Bind methods to the real broker so `this` never points at the proxy.
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(broker) : value
+    },
+    has(_target, property) {
+      return property in (current() as object)
+    },
+    ownKeys() {
+      return Reflect.ownKeys(current() as object)
+    },
+    getOwnPropertyDescriptor(_target, property) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(current() as object, property)
+      return descriptor ? { ...descriptor, configurable: true } : undefined
+    },
+  })
+}
+
+function sharedHoldersMap(): Map<string, Set<symbol>> {
+  const globalObject = globalThis as unknown as Record<string, unknown>
+  let holders = globalObject[SHARED_HOLDERS_KEY] as Map<string, Set<symbol>> | undefined
+  if (!holders) {
+    holders = new Map<string, Set<symbol>>()
+    globalObject[SHARED_HOLDERS_KEY] = holders
+  }
+  return holders
+}
+
+/**
+ * Every live, unreleased `getSharedBroker` handle for a database path, across
+ * every module generation. A reload replaces the registry entry, but it must
+ * never forget the Locations loaded by an older module: their references are
+ * what keep the shared poller alive.
+ */
+function sharedHolders(key: string): Set<symbol> {
+  const all = sharedHoldersMap()
+  let holders = all.get(key)
+  if (!holders) {
+    holders = new Set<symbol>()
+    all.set(key, holders)
+  }
+  return holders
+}
+
+/** @internal Test-only: the process-global cross-generation holder map. */
+export function __sharedBrokerHoldersForTests(): Map<string, Set<symbol>> {
+  return sharedHoldersMap()
+}
+
+export function getSharedBroker(opts?: PluginOptions): { broker: FleetBroker; releaseRef(): void } {
+  const registry = sharedRegistry()
+  const key = resolveDbPath(opts?.dbPath)
+
+  const holder = Symbol("opencode-machines-holder")
+  const holders = sharedHolders(key)
+  holders.add(holder)
+
+  let entry = registry.get(key)
+  if (!entry || entry.gen !== MODULE_GEN) {
+    if (entry) {
+      // A newer module generation takes the entry over, but the holders of the
+      // older generation stay counted: drop only the timers, never the refs.
+      try { entry.broker.stop() } catch {}
+    }
+    entry = installSharedEntry(registry, key, opts)
+  }
+  // The registry refcount is the process-wide holder count, not one generation's.
+  entry.refs = holders.size
+
+  let released = false
+  /** The broker this handle last reached, kept so a released handle still answers. */
+  let lastKnownBroker = entry.broker
+
+  const currentBroker = (): FleetBroker => {
+    const active = holders.size > 0
+    const current = registry.get(key)
+    if (current) {
+      lastKnownBroker = current.broker
+      // A still-live holder must never be stranded on a stopped poll timer:
+      // anything (a stale stop(), a disposed generation) can stop it, so the
+      // next access restarts a poll:true broker.
+      if (
+        active &&
+        current.broker.pollEnabled === true &&
+        typeof current.broker.isPolling === "function" &&
+        !current.broker.isPolling()
+      ) {
+        try { current.broker.start() } catch {}
+      }
+      return current.broker
+    }
+    if (!active) return lastKnownBroker
+    // The entry was disposed while holders (of any generation) remain: revive
+    // a fresh generation for the same database path instead of staying dead.
+    const revived = installSharedEntry(registry, key, opts)
+    revived.refs = holders.size
+    lastKnownBroker = revived.broker
+    return revived.broker
+  }
+
+  const broker = entry.proxy ?? (entry.proxy = createLiveBrokerProxy(currentBroker))
+  return {
+    broker,
+    releaseRef(): void {
+      if (released) return
+      released = true
+      holders.delete(holder)
+      const current = registry.get(key)
+      if (current) {
+        current.refs = holders.size
+        // Other Locations, including ones from earlier module generations,
+        // still hold this broker: keep its poll timer alive.
+        if (holders.size > 0) return
+        registry.delete(key)
+        lastKnownBroker = current.broker
+        try { current.broker.stop() } catch {}
+        try {
+          current.broker.db.close()
+        } catch {
+          // Already closed by the owner.
+        }
+      }
+      if (holders.size === 0) sharedHoldersMap().delete(key)
+    },
+  }
+}
