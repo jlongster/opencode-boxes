@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test"
 import plugin, {
   createRpcHandlers,
   createToolDefinitions,
+  parseSessionEndEvent,
   parseShellEvent,
   parseWorkdirBoxKey,
   registerBoxesTools,
@@ -214,6 +215,9 @@ function createFakeBroker() {
     release: [] as any[],
     setState: [] as any[],
     shellEvents: [] as any[],
+    pickOrWait: [] as any[],
+    cancelWait: [] as any[],
+    sessionEvents: [] as any[],
     listCheckouts: [] as any[],
     changeListeners: [] as Array<() => void>,
   }
@@ -356,6 +360,18 @@ function createFakeBroker() {
     handleShellEvent: (type: string, info: any) => {
       calls.shellEvents.push({ type, info })
     },
+    pickOrWait: async (request: any, opts: any) => {
+      calls.pickOrWait.push({ request, opts })
+      return { ok: false, reason: "queue wait aborted", selected: null, task: null, ranked: [], excluded: [], wait_id: "wait_1" }
+    },
+    cancelWait: (selector: any) => {
+      calls.cancelWait.push(selector)
+      return selector.id === "wait_missing" ? [] : [{ id: selector.id ?? "wait_1", title: "queued" }]
+    },
+    handleSessionEvent: (type: string, sessionId: string) => {
+      calls.sessionEvents.push({ type, sessionId })
+      return 1
+    },
     getSnapshot: (historyLimit?: number) => {
       calls.snapshotLimits.push(historyLimit)
       return SNAPSHOT
@@ -371,6 +387,7 @@ const EXPECTED_TOOLS = [
   "pick",
   "run",
   "release",
+  "cancel_wait",
   "repos",
   "drain",
   "refresh",
@@ -383,6 +400,7 @@ const EXPECTED_METHODS = [
   "pick",
   "run",
   "release",
+  "cancel_wait",
   "drain",
   "repos",
   "refresh",
@@ -397,10 +415,10 @@ describe("plugin entrypoint", () => {
 })
 
 describe("BoxesRpc definition", () => {
-  test("declares the boxes id, ten methods, and the changed event", () => {
+  test("declares the boxes id, eleven methods, and the changed event", () => {
     expect(BoxesRpc.id).toBe("boxes")
     expect(Object.keys(BoxesRpc.methods).sort()).toEqual([...EXPECTED_METHODS].sort())
-    expect(Object.keys(BoxesRpc.methods)).toHaveLength(10)
+    expect(Object.keys(BoxesRpc.methods)).toHaveLength(11)
     expect("heartbeat" in BoxesRpc.methods).toBe(false)
     for (const name of EXPECTED_METHODS) {
       const method = (BoxesRpc.methods as any)[name]
@@ -561,7 +579,7 @@ describe("RPC handlers", () => {
 })
 
 describe("Code Mode tools", () => {
-  test("defines all nine tools under the boxes namespace with codemode and JSON schemas", () => {
+  test("defines all ten tools under the boxes namespace with codemode and JSON schemas", () => {
     const { broker } = createFakeBroker()
     const definitions = createToolDefinitions(broker)
     expect(definitions.map((definition) => definition.name)).toEqual(EXPECTED_TOOLS)
@@ -770,5 +788,56 @@ describe("execute.before hook", () => {
 
     // No hook API on older hosts: registration degrades to null, not a crash.
     expect(registerShellCommandHook({}, broker)).toBeNull()
+  })
+})
+
+describe("queued waits end with their caller (#240)", () => {
+  test("a queued pick hands the call's abort signal to the broker; a plain pick never reads it", async () => {
+    const { broker, calls } = createFakeBroker()
+    const pick = createToolDefinitions(broker).find((definition) => definition.name === "pick")!
+    const controller = new AbortController()
+    const queued = await pick.execute({ title: "t", queue: true }, { sessionID: "ses_a", signal: controller.signal })
+    expect(calls.pickOrWait[0].opts.signal).toBe(controller.signal)
+    expect((queued as any).output.wait_id).toBe("wait_1")
+
+    let read = false
+    await pick.execute({ title: "t" }, {
+      sessionID: "ses_a",
+      get signal() {
+        read = true
+        return controller.signal
+      },
+    })
+    expect(read).toBe(false)
+    expect(calls.pickOrWait).toHaveLength(1)
+  })
+
+  test("cancel_wait withdraws by id or defaults to the caller's session; release accepts a wait id", async () => {
+    const { broker, calls } = createFakeBroker()
+    const definitions = new Map(createToolDefinitions(broker).map((definition) => [definition.name, definition]))
+    const byId = await definitions.get("cancel_wait")!.execute({ id: "wait_9" }, { sessionID: "ses_a" })
+    expect((byId as any).output.ok).toBe(true)
+    await definitions.get("cancel_wait")!.execute({}, { sessionID: "ses_a" })
+    expect(calls.cancelWait).toEqual([{ id: "wait_9" }, { session_id: "ses_a" }])
+
+    const released = await definitions.get("release")!.execute({ task_id: "wait_missing" }, {})
+    expect((released as any).output.ok).toBe(false)
+    expect(calls.release).toHaveLength(0)
+    const handlers = createRpcHandlers(broker)
+    expect(((await handlers.cancel_wait({ claim_key: "ck" })) as any).ok).toBe(true)
+  })
+
+  test("session end events are recognised in V2 and V1 shapes", () => {
+    expect(parseSessionEndEvent({ type: "session.deleted", data: { sessionID: "ses_a" } })).toEqual({ type: "deleted", sessionId: "ses_a" })
+    expect(parseSessionEndEvent({ type: "session.execution.interrupted", data: { sessionID: "ses_b" } })).toEqual({
+      type: "interrupted",
+      sessionId: "ses_b",
+    })
+    expect(parseSessionEndEvent({ type: "session.deleted", properties: { info: { id: "ses_c" } } })).toEqual({
+      type: "deleted",
+      sessionId: "ses_c",
+    })
+    expect(parseSessionEndEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } })).toBeNull()
+    expect(parseSessionEndEvent({ type: "shell.exited", data: { sessionID: "ses_a" } })).toBeNull()
   })
 })

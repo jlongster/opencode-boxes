@@ -472,6 +472,8 @@ export interface PickResult {
   readonly unsatisfiable?: boolean
   /** Time spent in the fair waiting queue before this pick got its box. */
   readonly queued_wait_ms?: number
+  /** The wait id this pick held in the fair queue (withdraw it with `boxes.cancel_wait`). */
+  readonly wait_id?: string
 }
 
 /** One waiter in the broker's fair FIFO queue, shaped for snapshots and `listWaitQueue()`. */
@@ -489,6 +491,11 @@ export interface WaitQueueEntry {
   readonly enqueued_at_ms: number
   readonly waited_ms: number
   readonly deadline_ms: number
+  /** The box this waiter is pinned to (it waits for that box only), or null. */
+  readonly box: string | null
+  readonly claim_key: string | null
+  /** Why the last grant attempt refused this waiter, e.g. its pinned box is busy. */
+  readonly blocked_reason: string | null
 }
 
 /** A task's owner, in the flat shape `boxes.list` reports per box. */

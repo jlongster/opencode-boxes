@@ -6,7 +6,7 @@
  * plain JSON Schemas. `ctx.rpc.register` accepts the plain `{ id, methods, events }` object from `rpc.ts`.
  *
  * Everything stateful lives behind `FleetBroker` (server/poller.ts): this file wires the RPC, the `shell.*`
- * event subscriber, and nine compact `boxes.*` Code Mode tools onto it. Leases have no heartbeat: a shell's
+ * event subscriber, and ten compact `boxes.*` Code Mode tools onto it. Leases have no heartbeat: a shell's
  * lifetime is the lease.
  */
 import type { FleetBroker, ShellEventInfo } from "./server/poller.ts"
@@ -32,7 +32,7 @@ const CHANGE_DEBOUNCE_MS = 250
 
 export type { FleetBroker }
 
-/** The nine `boxes.*` Code Mode tool definitions, bound to one broker. */
+/** The ten `boxes.*` Code Mode tool definitions, bound to one broker. */
 export function createToolDefinitions(broker: FleetBroker) {
   return [
     {
@@ -78,7 +78,9 @@ export function createToolDefinitions(broker: FleetBroker) {
         "OPENCODE_TASK_ID processes, run, and released after a 15-minute grace (boxes.run releases immediately). " +
         "Long work (kind hunt/long/campaign/fuzz/soak/benchmark, long: true, or est_duration_min >= 15) leaves the " +
         "reserved free workers for short work. Pass queue: true (or queue_wait_ms, alias wait_ms) to wait in the " +
-        "fair queue instead of failing when no box is free. Use dry_run to inspect the ranking without claiming. " +
+        "fair queue instead of failing when no box is free. The wait ends when the call is aborted (its job " +
+        "cancelled) or withdrawn with boxes.cancel_wait; a queued pick pinned with box waits for that box only, " +
+        "even while others are free. Use dry_run to inspect the ranking without claiming. " +
         "A pinned pick (box: \"worker-1\") whose size or est_cores/est_ram_mb exceeds that box's hardware fails " +
         "fast and is never queued: it returns ok: false, unsatisfiable: true, and a reason naming the box's real " +
         "cores and RAM. " +
@@ -97,8 +99,12 @@ export function createToolDefinitions(broker: FleetBroker) {
         request.caller_session = context?.sessionID ?? request.caller_session
         request.caller_agent = context?.agent ?? request.caller_agent
         const queued = request.queue === true || (request.queue_wait_ms ?? 0) > 0
+        // The call's abort signal ends the queued wait: a cancelled job or a
+        // stopped agent never leaves a waiter behind.
         const picked =
-          queued && typeof broker.pickOrWait === "function" ? await broker.pickOrWait(request) : broker.pick(request)
+          queued && typeof broker.pickOrWait === "function"
+            ? await broker.pickOrWait(request, { signal: callSignal(context) })
+            : broker.pick(request)
         const result = compactPickResult(picked)
         return { output: result, content: JSON.stringify(result) }
       },
@@ -124,7 +130,10 @@ export function createToolDefinitions(broker: FleetBroker) {
         const request = toRunRequest(input)
         request.caller_session = context?.sessionID ?? request.caller_session
         request.caller_agent = context?.agent ?? request.caller_agent
-        const result = compactRunResult(await broker.run(request))
+        const queued = request.queue === true || (request.queue_wait_ms ?? 0) > 0
+        const result = compactRunResult(
+          await broker.run(request, queued ? { signal: callSignal(context) } : undefined),
+        )
         return { output: result, content: JSON.stringify(result) }
       },
     },
@@ -137,7 +146,13 @@ export function createToolDefinitions(broker: FleetBroker) {
       input: BoxesRpc.methods.release.input,
       output: { type: "object" },
       execute: async (input: any) => {
-        const task = broker.release(String(input.task_id), {
+        const id = String(input.task_id)
+        if (id.startsWith("wait_") && typeof broker.cancelWait === "function") {
+          const withdrawn = broker.cancelWait({ id })
+          const result = { ok: withdrawn.length > 0, task: null, withdrawn }
+          return { output: result, content: JSON.stringify(result) }
+        }
+        const task = broker.release(id, {
           ...(input.status !== undefined ? { status: input.status } : {}),
           ...(input.error !== undefined ? { error: input.error } : {}),
         })
@@ -152,6 +167,22 @@ export function createToolDefinitions(broker: FleetBroker) {
           }
         }
         const result = { ok: task !== null, task: task ? compactTask(task) : null }
+        return { output: result, content: JSON.stringify(result) }
+      },
+    },
+
+    {
+      name: "cancel_wait",
+      description:
+        "Withdraw queued boxes.pick / boxes.run waits from the fair queue: by wait id (boxes.list wait_queue[].id, " +
+        "or wait_id on a pick result), by the pick's claim_key, or by session_id. With no argument it withdraws " +
+        "every wait owned by the calling session. The waiting call returns ok: false at once; no lease is touched. " +
+        "Aborting the call that queued (cancelling its job) withdraws its wait too.",
+      options: { namespace: NAMESPACE, codemode: true },
+      input: BoxesRpc.methods.cancel_wait.input,
+      output: { type: "object" },
+      execute: async (input: any, context: any) => {
+        const result = cancelWaits(broker, input, context?.sessionID)
         return { output: result, content: JSON.stringify(result) }
       },
     },
@@ -224,15 +255,19 @@ export function createRpcHandlers(broker: FleetBroker) {
         : broker.getSnapshot(input?.history_limit),
     register: async (input: any) => broker.register(toRegisterInput(input)),
     remove: async (input: any) => ({ removed: broker.remove(String(input.key)) }),
-    pick: async (input: any) => {
+    pick: async (input: any, context?: any) => {
       const request: any = toPickRequest(input)
       if (request.queue_wait_ms === undefined && typeof input?.wait_ms === "number") {
         request.queue_wait_ms = input.wait_ms
       }
       const queued = request.queue === true || (request.queue_wait_ms ?? 0) > 0
-      return queued && typeof broker.pickOrWait === "function" ? broker.pickOrWait(request) : broker.pick(request)
+      // A dropped RPC connection aborts the call: its waiter leaves the queue.
+      return queued && typeof broker.pickOrWait === "function"
+        ? broker.pickOrWait(request, { signal: callSignal(context) })
+        : broker.pick(request)
     },
-    run: async (input: any) => broker.run(toRunRequest(input)),
+    run: async (input: any, context?: any) => broker.run(toRunRequest(input), { signal: callSignal(context) }),
+    cancel_wait: async (input: any) => cancelWaits(broker, input, undefined),
     release: async (input: any) => {
       const task = broker.release(String(input.task_id), {
         ...(input.status !== undefined ? { status: input.status } : {}),
@@ -258,7 +293,7 @@ export function createRpcHandlers(broker: FleetBroker) {
   }
 }
 
-/** Adds the namespace and all nine tools to a Code Mode tools registry. */
+/** Adds the namespace and all ten tools to a Code Mode tools registry. */
 export function registerBoxesTools(tools: any, broker: FleetBroker): void {
   tools.namespace?.({ name: NAMESPACE, description: NAMESPACE_DESCRIPTION })
   for (const definition of createToolDefinitions(broker)) tools.add(definition)
@@ -366,6 +401,15 @@ export default {
     // shell.created / shell.exited from the host, in whichever subscription shape it exposes
     let stopShellEvents: (() => void) | null = null
     const handleEvent = (event: unknown) => {
+      const ended = parseSessionEndEvent(event)
+      if (ended) {
+        try {
+          broker.handleSessionEvent?.(ended.type, ended.sessionId)
+        } catch (error) {
+          warn(`couldn't withdraw a session's waits: ${error}`)
+        }
+        return
+      }
       const parsed = parseShellEvent(event)
       if (!parsed) return
       try {
@@ -614,6 +658,7 @@ function compactPickResult(result: any) {
     ranked: (result.ranked ?? []).slice(0, 10).map(compactRanked),
     excluded: result.excluded ?? [],
     queued_wait_ms: result.queued_wait_ms ?? null,
+    wait_id: result.wait_id ?? null,
   }
 }
 
@@ -748,6 +793,64 @@ function collectRepos(broker: FleetBroker, input: any) {
 // ---------------------------------------------------------------------------
 // shell events
 // ---------------------------------------------------------------------------
+
+/**
+ * The tool or RPC call's abort signal, or undefined. Only read for queued
+ * waits: reading a tool context's `signal` opts the call into a cooperative
+ * stop, which a queued wait honours by leaving the queue at once.
+ */
+export function callSignal(context: any): AbortSignal | undefined {
+  try {
+    const signal = context?.signal ?? context?.abort
+    return signal && typeof signal.addEventListener === "function" ? (signal as AbortSignal) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** `boxes.cancel_wait`: withdraw by id, claim_key or session (default: the caller's session). */
+export function cancelWaits(broker: FleetBroker, input: any, callerSession: string | undefined) {
+  if (typeof broker.cancelWait !== "function") return { ok: false, withdrawn: [], reason: "broker cannot withdraw waits" }
+  const selector: { id?: string; claim_key?: string; session_id?: string } = {}
+  if (typeof input?.id === "string" && input.id) selector.id = input.id
+  if (typeof input?.claim_key === "string" && input.claim_key) selector.claim_key = input.claim_key
+  if (typeof input?.session_id === "string" && input.session_id) selector.session_id = input.session_id
+  if (Object.keys(selector).length === 0) {
+    if (!callerSession) return { ok: false, withdrawn: [], reason: "pass id, claim_key or session_id" }
+    selector.session_id = callerSession
+  }
+  const withdrawn = broker.cancelWait(selector)
+  return {
+    ok: withdrawn.length > 0,
+    withdrawn,
+    reason: withdrawn.length > 0 ? "withdrew " + withdrawn.length + " queued wait(s)" : "no matching queued wait",
+  }
+}
+
+/**
+ * A session that ended for good or was stopped: `session.deleted`,
+ * `session.execution.interrupted` and `session.execution.failed` (V2 `data`
+ * or V1 `properties` payloads). Its queued waits are withdrawn.
+ */
+export function parseSessionEndEvent(
+  event: any,
+): { type: "deleted" | "interrupted" | "failed"; sessionId: string } | null {
+  if (!event || typeof event !== "object") return null
+  const type = event.type ?? event.name ?? event.event ?? event.kind
+  const kind =
+    type === "session.deleted"
+      ? "deleted"
+      : type === "session.execution.interrupted"
+        ? "interrupted"
+        : type === "session.execution.failed"
+          ? "failed"
+          : null
+  if (!kind) return null
+  const payload = event.data ?? event.properties ?? event.payload ?? {}
+  const sessionId = payload.sessionID ?? payload.session_id ?? payload.info?.id ?? payload.id
+  if (typeof sessionId !== "string" || !sessionId) return null
+  return { type: kind, sessionId }
+}
 
 export function parseShellEvent(
   event: any,

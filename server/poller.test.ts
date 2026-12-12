@@ -2004,6 +2004,74 @@ describe("fair waiting queue", () => {
     expect(result.reason).toBe("queue wait timed out after 10000ms")
     expect(broker.listWaitQueue()).toHaveLength(0)
   })
+
+  test("aborting the caller removes its waiter at once and frees its place (#240)", async () => {
+    const { broker } = await queueBroker()
+    const heldId = holdOnlyBox(broker, "ses_hold")
+
+    const controller = new AbortController()
+    let waitId = ""
+    const aborted = broker.pickOrWait(
+      { title: "cancelled job", caller_session: "ses_gone", queue: true, queue_wait_ms: 600_000 },
+      { signal: controller.signal, onEnqueue: (id) => (waitId = id) },
+    )
+    const behind = broker.pickOrWait({ title: "next", caller_session: "ses_next", queue: true, queue_wait_ms: 600_000 })
+    expect(broker.listWaitQueue().map((entry) => entry.id)[0]).toBe(waitId)
+
+    controller.abort()
+    const result = await aborted
+    expect(result.ok).toBe(false)
+    expect(result.reason).toBe("queue wait aborted")
+    expect(result.wait_id).toBe(waitId)
+    expect(broker.listWaitQueue().map((entry) => entry.title)).toEqual(["next"])
+
+    await freeTask(broker, heldId)
+    expect((await behind).task?.title).toBe("next")
+  })
+
+  test("an already-aborted caller never claims a box", async () => {
+    const { broker } = await queueBroker()
+    const controller = new AbortController()
+    controller.abort()
+    const result = await broker.pickOrWait({ title: "too late", queue: true }, { signal: controller.signal })
+    expect(result.ok).toBe(false)
+    expect(broker.getSnapshot().boxes.flatMap((box) => box.active_tasks)).toHaveLength(0)
+  })
+
+  test("cancelWait withdraws by id, claim_key or session, and session ends withdraw too", async () => {
+    const { broker } = await queueBroker()
+    const heldId = holdOnlyBox(broker, "ses_hold")
+    const wait = (title: string, session: string, claimKey?: string) =>
+      broker.pickOrWait({
+        title,
+        caller_session: session,
+        queue: true,
+        queue_wait_ms: 600_000,
+        ...(claimKey ? { claim_key: claimKey } : {}),
+      })
+    const a = wait("a", "ses_a")
+    const b = wait("b", "ses_b", "ck-b")
+    const c1 = wait("c1", "ses_c")
+    const c2 = wait("c2", "ses_c")
+    const d = wait("d", "ses_d")
+    const idOf = (title: string) => broker.listWaitQueue().find((entry) => entry.title === title)!.id
+
+    expect(broker.cancelWait({ id: idOf("a") }).map((entry) => entry.title)).toEqual(["a"])
+    expect(broker.cancelWait({ claim_key: "ck-b" }).map((entry) => entry.title)).toEqual(["b"])
+    expect(broker.cancelWait({ session_id: "ses_c" }).map((entry) => entry.title)).toEqual(["c1", "c2"])
+    expect(broker.cancelWait({ id: "wait_missing" })).toEqual([])
+    expect(broker.cancelWait({})).toEqual([])
+    for (const settled of await Promise.all([a, b, c1, c2])) {
+      expect(settled.ok).toBe(false)
+      expect(settled.reason).toBe("queue wait withdrawn")
+    }
+
+    expect(broker.handleSessionEvent?.("deleted", "ses_d")).toBe(1)
+    expect((await d).reason).toBe("queue wait withdrawn: session deleted")
+    expect(broker.listWaitQueue()).toHaveLength(0)
+    await freeTask(broker, heldId)
+  })
+
 })
 
 describe("one owner view", () => {
@@ -2358,6 +2426,62 @@ describe("box sizes", () => {
     expect(skipped.ok).toBe(false)
     expect(skipped.reason).toBe("broker stopped")
   })
+
+  test("a small request gets a free small box at once while a large request waits (#240)", async () => {
+    const { broker } = await sizedBroker({
+      s1: { cores: 4, ramGiB: 8 },
+      s2: { cores: 4, ramGiB: 8 },
+      l1: { cores: 8, ramGiB: 16 },
+    })
+    const heldLarge = broker.pick({ title: "hold large", size: "large", caller_session: "ses_hold" })
+    expect(heldLarge.box).toBe("l1")
+
+    const largeWait = broker.pickOrWait({
+      title: "large waiter",
+      size: "large",
+      caller_session: "ses_large",
+      queue: true,
+      queue_wait_ms: 60_000,
+    })
+    expect(broker.listWaitQueue().map((entry) => entry.title)).toEqual(["large waiter"])
+
+    // Queued or not, a small request with a free small box never waits behind the large one.
+    const small = await broker.pickOrWait({ title: "small now", caller_session: "ses_small", queue: true, queue_wait_ms: 60_000 })
+    expect(small.ok).toBe(true)
+    expect(small.box).toMatch(/^s[12]$/)
+
+    // A small waiter queued while both small boxes were busy is granted as soon as one frees.
+    const other = broker.pick({ title: "small two", caller_session: "ses_small2" })
+    expect(other.ok).toBe(true)
+    const smallWait = broker.pickOrWait({ title: "small waiter", caller_session: "ses_small3", queue: true, queue_wait_ms: 60_000 })
+    expect(broker.listWaitQueue().map((entry) => entry.title)).toEqual(["large waiter", "small waiter"])
+    await freeTask(broker, small.task!.id)
+    const granted = await smallWait
+    expect(granted.ok).toBe(true)
+    expect(granted.box).toBe(small.box)
+    expect(broker.listWaitQueue().map((entry) => entry.title)).toEqual(["large waiter"])
+
+    broker.stop()
+    expect((await largeWait).ok).toBe(false)
+  })
+
+  test("a queued pick pinned to a busy box shows its pin and why it waits", async () => {
+    const { broker } = await sizedBroker({
+      s1: { cores: 4, ramGiB: 8 },
+      s2: { cores: 4, ramGiB: 8 },
+    })
+    expect(broker.pick({ title: "holder", box: "s1" }).ok).toBe(true)
+    const pinned = broker.pickOrWait({ title: "pinned", box: "s1", claim_key: "ck-1", queue: true, queue_wait_ms: 60_000 })
+    const [entry] = broker.listWaitQueue()
+    expect(entry.box).toBe("s1")
+    expect(entry.claim_key).toBe("ck-1")
+    expect(entry.blocked_reason).toContain("s1 (box already has an active exclusive task)")
+    // s2 is free, but the pin means this waiter is not stuck behind anyone.
+    expect(broker.getSnapshot().free_workers_by_size).toEqual({ small: 1, large: 0 })
+    broker.stop()
+    expect((await pinned).ok).toBe(false)
+  })
+
 })
 
 describe("pinned hardware fail-fast", () => {

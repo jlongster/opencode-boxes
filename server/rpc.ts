@@ -200,11 +200,24 @@ export const BoxesRpc = {
       input: {
         type: "object",
         properties: {
-          task_id: { type: "string" },
+          task_id: { type: "string", description: "Task id to release, or a queued wait id (wait_…) to withdraw." },
           status: { type: "string", enum: RELEASE_STATUSES },
           error: { type: ["string", "null"] },
         },
         required: ["task_id"],
+        additionalProperties: false,
+      },
+      output: { type: "object" },
+    },
+
+    cancel_wait: {
+      input: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Wait id from boxes.list wait_queue[].id or a pick's wait_id." },
+          claim_key: { type: "string", description: "Withdraw the queued pick that carries this claim_key." },
+          session_id: { type: "string", description: "Withdraw every queued wait this session owns." },
+        },
         additionalProperties: false,
       },
       output: { type: "object" },

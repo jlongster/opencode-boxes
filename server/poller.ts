@@ -161,6 +161,10 @@ interface WaitQueueWaiter {
   timer: ReturnType<typeof setTimeout> | null
   settled: boolean
   resolve: (result: PickResult) => void
+  /** Why the last drain could not grant this waiter (shown in `boxes.list`). */
+  lastReason: string | null
+  /** Detaches the caller's abort listener once the waiter settles. */
+  detach: (() => void) | null
 }
 
 /** The public broker contract used by server.ts, tools and tests. */
@@ -180,13 +184,23 @@ export interface FleetBroker {
   clean(request?: CleanRequest): Promise<CleanResult>
   pick(request: PickRequest): PickResult
   /** Pick now, or wait in the fair FIFO queue until a box frees up or the wait expires. */
-  pickOrWait(request: PickRequest, opts?: { signal?: AbortSignal }): Promise<PickResult>
+  pickOrWait(
+    request: PickRequest,
+    opts?: { signal?: AbortSignal; onEnqueue?: (waitId: string) => void },
+  ): Promise<PickResult>
   /** Waiters in fair order, shaped for `boxes.list` and operators. */
   listWaitQueue(): readonly WaitQueueEntry[]
+  /**
+   * Withdraw queued picks: by wait id, by the pick's claim_key, or every
+   * waiter a session owns. Each withdrawn caller gets `ok: false` at once.
+   */
+  cancelWait(selector: { id?: string; claim_key?: string; session_id?: string }, reason?: string): readonly WaitQueueEntry[]
+  /** A session ended (deleted, interrupted or failed): withdraw every waiter it owns. */
+  handleSessionEvent?(type: "deleted" | "interrupted" | "failed", sessionId: string): number
   /** Try to grant queued waiters against current capacity. */
   drainWaitQueue(): void
   /** Pick a worker, start the command in a shell and (optionally) wait for it to exit. */
-  run(request: RunRequest): Promise<RunResult>
+  run(request: RunRequest, opts?: { signal?: AbortSignal }): Promise<RunResult>
   /** Check tracked shells and idle manual claims for liveness, cleaning up dead work. */
   reapTasks(): Promise<{ released: number; expired: number; hung: number; cleaned: number; phantom: number }>
   register(input: RegisterBoxInput): BoxRow
@@ -955,6 +969,9 @@ export function createBroker(
         if (!result.os && result.load1 === undefined) throw new Error("Empty Tier A probe output")
         recordProbe(box, result, atMs)
         if (result.machineUid) machineUids.push({ boxKey: box.key, machineUid: result.machineUid })
+        // A box that just came online serves waiters now, not after this
+        // tick's slowest probe settles (up to the 45 s stall eviction).
+        drainWaitQueue()
 
         // Low disk pressure kicks off a GC in the background; Tier A never waits on it.
         const freshBox = db.getBox(box.key) ?? box
@@ -1504,6 +1521,9 @@ export function createBroker(
         enqueued_at_ms: waiter.enqueuedAtMs,
         waited_ms: Math.max(0, atMs - waiter.enqueuedAtMs),
         deadline_ms: waiter.deadlineMs,
+        box: waiter.request.box ?? null,
+        claim_key: waiter.request.claim_key ?? null,
+        blocked_reason: waiter.lastReason,
       }
     })
   }
@@ -1517,7 +1537,50 @@ export function createBroker(
     }
     const index = waiters.indexOf(waiter)
     if (index >= 0) waiters.splice(index, 1)
-    waiter.resolve(result)
+    const detach = waiter.detach
+    waiter.detach = null
+    detach?.()
+    waiter.resolve({ ...result, wait_id: waiter.id })
+  }
+
+  function withdrawnResult(reason: string): PickResult {
+    return { ok: false, selected: null, task: null, reason, ranked: [], excluded: [] }
+  }
+
+  /**
+   * Withdraw queued picks by wait id, by claim_key, or by owning session. A
+   * withdrawn waiter is removed from the queue at once and its caller gets
+   * `ok: false`; nothing it never held is released.
+   */
+  function cancelWait(
+    selector: { id?: string; claim_key?: string; session_id?: string },
+    reason = "queue wait withdrawn",
+  ): readonly WaitQueueEntry[] {
+    const hasSelector = selector.id != null || selector.claim_key != null || selector.session_id != null
+    if (!hasSelector) return []
+    const listed = new Map(listWaitQueue().map((entry) => [entry.id, entry]))
+    const withdrawn: WaitQueueEntry[] = []
+    for (const waiter of [...waiters]) {
+      if (waiter.settled) continue
+      if (selector.id != null && waiter.id !== selector.id) continue
+      if (selector.claim_key != null && waiter.request.claim_key !== selector.claim_key) continue
+      if (selector.session_id != null && waiter.sessionId !== selector.session_id) continue
+      const entry = listed.get(waiter.id)
+      settleWaiter(waiter, withdrawnResult(reason))
+      if (entry) withdrawn.push(entry)
+    }
+    if (withdrawn.length > 0) {
+      emit()
+      // A withdrawn large waiter no longer holds large boxes back from small work.
+      drainWaitQueue()
+    }
+    return withdrawn
+  }
+
+  /** A session that ended can no longer use a box: its waiters leave the queue. */
+  function handleSessionEvent(type: "deleted" | "interrupted" | "failed", sessionId: string): number {
+    if (!sessionId) return 0
+    return cancelWait({ session_id: sessionId }, "queue wait withdrawn: session " + type).length
   }
 
   /**
@@ -1546,8 +1609,18 @@ export function createBroker(
       granted = false
       for (const waiter of fairOrder()) {
         if (waiter.settled) continue
-        const result = pick(waiter.request)
-        if (!result.ok) continue
+        let result: PickResult
+        try {
+          result = pick(waiter.request)
+        } catch (error) {
+          // One waiter's failed pick must never stall the waiters behind it.
+          waiter.lastReason = "pick failed: " + errorMessage(error)
+          continue
+        }
+        if (!result.ok) {
+          waiter.lastReason = result.reason
+          continue
+        }
         settleWaiter(waiter, { ...result, queued_wait_ms: Math.max(0, now() - waiter.enqueuedAtMs) })
         grantSeq += 1
         if (waiter.sessionId) lastGrantedSeq.set(waiter.size + "\0" + waiter.sessionId, grantSeq)
@@ -1561,7 +1634,12 @@ export function createBroker(
    * Pick now, or wait in the fair queue. The immediate `pick()` stays
    * synchronous for existing callers; only a real refusal enqueues.
    */
-  function pickOrWait(request: PickRequest, options: { signal?: AbortSignal } = {}): Promise<PickResult> {
+  function pickOrWait(
+    request: PickRequest,
+    options: { signal?: AbortSignal; onEnqueue?: (waitId: string) => void } = {},
+  ): Promise<PickResult> {
+    // A caller that already went away must not be handed a lease it cannot use.
+    if (options.signal?.aborted) return Promise.resolve(withdrawnResult("queue wait aborted"))
     const immediate = pick(request)
     // An unsatisfiable pinned request can never be granted by waiting: never
     // enqueue it (it would hold a queue slot until its deadline for nothing).
@@ -1574,7 +1652,7 @@ export function createBroker(
     if (waitMs <= 0) return Promise.resolve(immediate)
 
     const enqueuedAtMs = now()
-    return new Promise<PickResult>((resolve) => {
+    const waited = new Promise<PickResult>((resolve) => {
       const waiter: WaitQueueWaiter = {
         id: nextId("wait"),
         seq: ++waitSeq,
@@ -1586,6 +1664,8 @@ export function createBroker(
         timer: null,
         settled: false,
         resolve,
+        lastReason: immediate.reason,
+        detach: null,
       }
       waiters.push(waiter)
 
@@ -1595,26 +1675,37 @@ export function createBroker(
       ;(timer as { unref?: () => void }).unref?.()
       waiter.timer = timer
 
-      if (options.signal) {
+      // The waiter lives exactly as long as its caller: an aborted tool call
+      // (cancelled Code Mode job, stopped agent, dropped RPC) leaves the queue.
+      const signal = options.signal
+      if (signal) {
         const abort = (): void => {
-          settleWaiter(waiter, {
-            ok: false,
-            selected: null,
-            task: null,
-            reason: "queue wait aborted",
-            ranked: [],
-            excluded: [],
-          })
+          if (waiter.settled) return
+          settleWaiter(waiter, withdrawnResult("queue wait aborted"))
+          emit()
+          drainWaitQueue()
         }
-        if (options.signal.aborted) {
-          abort()
-          return
-        }
-        options.signal.addEventListener("abort", abort, { once: true })
+        signal.addEventListener("abort", abort, { once: true })
+        waiter.detach = () => signal.removeEventListener("abort", abort)
+      }
+
+      try {
+        options.onEnqueue?.(waiter.id)
+      } catch {
+        // An observer must never break the wait.
       }
 
       // Capacity may have appeared between the first pick and enqueueing.
       drainWaitQueue()
+    })
+    const signal = options.signal
+    if (!signal) return waited
+    return waited.then((result) => {
+      // Granted, but the caller went away before it could see the lease: hand
+      // the box straight back rather than orphaning it until the grace ends.
+      if (!signal.aborted || !result.ok || !result.task || result.existing_claim) return result
+      release(result.task.id, { status: "cancelled", error: "queue wait aborted after grant" })
+      return { ...withdrawnResult("queue wait aborted"), wait_id: result.wait_id }
     })
   }
 
@@ -1947,7 +2038,7 @@ export function createBroker(
   }
 
   /** Pick a worker and run `command` there, waiting briefly for short commands. */
-  async function run(request: RunRequest): Promise<RunResult> {
+  async function run(request: RunRequest, options: { signal?: AbortSignal } = {}): Promise<RunResult> {
     const command = typeof request.command === "string" ? request.command : ""
     if (command.trim().length === 0) {
       return failedRun("command is required", {
@@ -1981,7 +2072,7 @@ export function createBroker(
       dry_run: false,
     }
     const queued = request.queue === true || (request.queue_wait_ms ?? 0) > 0
-    const picked = queued ? await pickOrWait(acquisition) : pick(acquisition)
+    const picked = queued ? await pickOrWait(acquisition, { signal: options.signal }) : pick(acquisition)
 
     if (!picked.ok || !picked.task) {
       return failedRun(picked.reason, {
@@ -2582,6 +2673,8 @@ export function createBroker(
     pick,
     pickOrWait,
     listWaitQueue,
+    cancelWait,
+    handleSessionEvent,
     drainWaitQueue,
     run,
     reapTasks,
