@@ -222,7 +222,17 @@ interface QueuedWaiter {
   request: PickRequest;
   /** Set once the broker settled the waiter (granted or refused/timed out/crashed). */
   resolved?: PickResult;
+  /** The caller's abort controller (the tool call's signal). */
+  controller?: AbortController;
+  /** When and how the caller went away (aborted, withdrew, or its session ended) while still waiting. */
+  callerGone?: { how: EndCallerHow; atMs: number };
+  /** True when the broker settled this waiter only after its caller had gone. */
+  resolvedAfterGone?: boolean;
+  /** Planted `drain-head-of-line`: the request is held behind a waiter of the other size, never submitted yet. */
+  held?: boolean;
 }
+
+type EndCallerHow = "abort" | "cancel_wait" | "session_end";
 
 interface FleetApp {
   dbPath: string;
@@ -344,6 +354,8 @@ interface FleetApp {
   stuckProbeViolations: string[];
   /** A pinned hardware-mismatched request that queued, reported ok, or hid its reason. */
   pinnedMismatchViolations: string[];
+  /** A queued pick that stayed queued (or got a lease) after its caller went away (#240). */
+  waiterLifetimeViolations: string[];
   /** How many isolated poller-health probes this trial has run. */
   pollerHealthChecks: number;
   /** Every queued pick the model is still following, keyed by model seq. */
@@ -1496,6 +1508,117 @@ function completeRpc(app: FleetApp, rpc: PendingRpc): void {
 }
 
 /** Flush queued microtasks so chained async steps (e.g. listPaired -> tierA, gcList -> gcRemove) enqueue cleanly. */
+/** Hand a model queued pick to the real broker and follow it until it settles. */
+function submitQueuedWaiter(
+  app: FleetApp,
+  key: string,
+  waiter: QueuedWaiter,
+  freeBySizeBefore: { small: number; large: number },
+  largeWaiterBefore: boolean,
+): void {
+  const request = waiter.request;
+  const seq = waiter.seq;
+  // The waiter's caller is a tool call: its abort signal is the caller's
+  // lifetime. The planted `abort-keeps-waiter` plugin never passes it.
+  const p = app.broker.pickOrWait(
+    request,
+    app.bug === "abort-keeps-waiter" ? {} : { signal: waiter.controller?.signal },
+  );
+  trackBg(app, p);
+  void p
+    .then((res) => {
+      const tracked = app.queuedWaiters.get(key);
+      if (!tracked || tracked.resolved !== undefined) return;
+      if (tracked.callerGone !== undefined) {
+        tracked.resolvedAfterGone = true;
+        tracked.resolved = res;
+        return;
+      }
+      const granted = res.ok && res.task !== null && res.queued_wait_ms !== undefined;
+      if (!granted) {
+        checkRequestPlacement(
+          app,
+          request,
+          res,
+          false,
+          "queue-now:" + seq,
+          freeBySizeBefore,
+          largeWaiterBefore,
+        );
+        tracked.resolved = res;
+        return;
+      }
+      // A queued grant is judged against the queue as it stood when the
+      // box freed (checkQueuedSmallGrant), not the enqueue-time snapshot.
+      if (resolveRequestSize(request) === "large" && res.task) {
+        checkRequestPlacement(
+          app,
+          request,
+          res,
+          false,
+          "queue:" + seq,
+          freeBySizeBefore,
+          largeWaiterBefore,
+        );
+        const picked = boxSizeOfTask(app, res.task);
+        if (picked !== null && picked !== "large") {
+          app.largeOnSmallViolations.push(
+            `queue:${seq}: large request landed on ${picked} box ${res.task.box_key}`,
+          );
+        }
+      }
+      recordQueueGrant(app, tracked, res, app.nowMs);
+      if (tracked.size === "small") armCrossSizeUnfair(app, tracked);
+      if (app.bug === "queue-unfair-fifo" && !tracked.isLong) {
+        maybePlantedUnfairGrant(app, tracked);
+      }
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * no-waiter-outlives-caller (#240): once a queued pick's caller is gone
+ * (its call aborted, it withdrew, or its session ended) the waiter leaves the
+ * queue at once and the caller is never handed a lease.
+ */
+function checkWaiterLifetimes(app: FleetApp, queue: readonly { title: string }[]): string[] {
+  const violations = [...app.waiterLifetimeViolations];
+  const queuedTitles = new Set(queue.map((entry) => entry.title));
+  for (const waiter of app.queuedWaiters.values()) {
+    const gone = waiter.callerGone;
+    if (!gone) continue;
+    const title = waiter.request.title ?? "";
+    if (queuedTitles.has(title)) {
+      violations.push(`${title} still queued ${app.nowMs - gone.atMs}ms after its caller went (${gone.how})`);
+    } else if (waiter.resolvedAfterGone && waiter.resolved?.ok) {
+      violations.push(`${title} was granted ${waiter.resolved.box ?? "a box"} after its caller went (${gone.how})`);
+    }
+  }
+  return violations;
+}
+
+/**
+ * never-blocked-while-free (#240): after every step no unexpired queued request
+ * still waits while a pick for it would succeed right now. In particular a
+ * small request is never held behind a large waiter while a small box is free
+ * (no head-of-line blocking across sizes).
+ */
+function checkBlockedWhileFree(app: FleetApp): string[] {
+  const violations: string[] = [];
+  for (const waiter of app.queuedWaiters.values()) {
+    if (waiter.resolved !== undefined || waiter.callerGone !== undefined) continue;
+    if (app.nowMs >= waiter.deadlineMs) continue;
+    const probe = app.broker.pick({ ...waiter.request, dry_run: true, queue: false, queue_wait_ms: 0 });
+    if (probe.ok) {
+      const ahead = app.broker.listWaitQueue().filter((entry) => entry.size !== waiter.size).map((entry) => entry.size + ":" + entry.title);
+      violations.push(
+        `${waiter.request.title} (${waiter.size}) waits while ${probe.box} is free for it [other-size waiters: ${ahead.join(",") || "none"}]`,
+      );
+    }
+  }
+  return violations;
+}
+
 async function drainMicrotasks(): Promise<void> {
   for (let i = 0; i < 8; i++) {
     await Promise.resolve();
@@ -1550,6 +1673,8 @@ export type FleetAction =
     }
   /** Try to grant queued waiters against current capacity (the fair drain). */
   | { op: "DrainQueue" }
+  /** A queued pick's caller goes away: its call is aborted, it withdraws, or its session ends (#240). */
+  | { op: "EndQueuedCaller"; seq: number; how: EndCallerHow }
   /** Await snapshotWithTitles() and check the resolved session titles. */
   | { op: "TitlesSnapshot" }
   | { op: "Release"; taskId: string; status: "done" | "failed" | "cancelled" }
@@ -1626,6 +1751,8 @@ export interface FleetSnap {
   pollerHealthViolations: string[];
   stuckProbeViolations: string[];
   pinnedMismatchViolations: string[];
+  waiterLifetimeViolations: string[];
+  blockedWhileFreeViolations: string[];
   claimKeyViolations: string[];
   committedBoxViolations: string[];
   crashLostTasks: string[];
@@ -2088,7 +2215,9 @@ function buildSnapshot(app: FleetApp): FleetSnap {
   // in strictly numbered fair order.
   const waitQueueViolations: string[] = [...app.waitQueueViolations];
   const queue = ownerSnap.wait_queue ?? [];
-  const unresolvedWaiters = [...app.queuedWaiters.values()].filter((waiter) => waiter.resolved === undefined);
+  const unresolvedWaiters = [...app.queuedWaiters.values()].filter(
+    (waiter) => waiter.resolved === undefined && !waiter.held,
+  );
   if (queue.length !== unresolvedWaiters.length) {
     waitQueueViolations.push(`snapshot wait_queue ${queue.length} != model ${unresolvedWaiters.length}`);
   }
@@ -2182,6 +2311,8 @@ function buildSnapshot(app: FleetApp): FleetSnap {
     pollerHealthViolations: [...app.pollerHealthViolations],
     stuckProbeViolations: [...app.stuckProbeViolations],
     pinnedMismatchViolations: [...app.pinnedMismatchViolations],
+    waiterLifetimeViolations: checkWaiterLifetimes(app, queue),
+    blockedWhileFreeViolations: checkBlockedWhileFree(app),
     claimKeyViolations: [...app.claimKeyViolations],
     committedBoxViolations: [...app.committedBoxViolations],
     crashLostTasks,
@@ -2742,6 +2873,7 @@ export const fleetHost = host<FleetApp, FleetAction, { ok: boolean; note?: strin
       pollerHealthViolations: [],
       stuckProbeViolations: [],
       pinnedMismatchViolations: [],
+      waiterLifetimeViolations: [],
       pollerHealthChecks: 0,
       queuedWaiters: new Map(),
       queueGrantLog: [],
@@ -3335,60 +3467,65 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
           enqueuedAtMs: app.nowMs,
           deadlineMs: app.nowMs + action.waitMs,
           request,
+          controller: new AbortController(),
         };
         app.queuedWaiters.set(key, waiter);
-        const p = app.broker.pickOrWait(request);
-        trackBg(app, p);
-        void p
-          .then((res) => {
-            const tracked = app.queuedWaiters.get(key);
-            if (!tracked || tracked.resolved !== undefined) return;
-            const granted = res.ok && res.task !== null && res.queued_wait_ms !== undefined;
-            if (!granted) {
-              checkRequestPlacement(
-                app,
-                request,
-                res,
-                false,
-                "queue-now:" + seq,
-                freeBySizeBefore,
-                largeWaiterBefore,
-              );
-              tracked.resolved = res;
-              return;
-            }
-            // A queued grant is judged against the queue as it stood when the
-            // box freed (checkQueuedSmallGrant), not the enqueue-time snapshot.
-            if (resolveRequestSize(request) === "large" && res.task) {
-              checkRequestPlacement(
-                app,
-                request,
-                res,
-                false,
-                "queue:" + seq,
-                freeBySizeBefore,
-                largeWaiterBefore,
-              );
-              const picked = boxSizeOfTask(app, res.task);
-              if (picked !== null && picked !== "large") {
-                app.largeOnSmallViolations.push(
-                  `queue:${seq}: large request landed on ${picked} box ${res.task.box_key}`,
-                );
-              }
-            }
-            recordQueueGrant(app, tracked, res, app.nowMs);
-            if (tracked.size === "small") armCrossSizeUnfair(app, tracked);
-            if (app.bug === "queue-unfair-fifo" && !tracked.isLong) {
-              maybePlantedUnfairGrant(app, tracked);
-            }
-          })
-          .catch(() => undefined);
+        // Planted bug `drain-head-of-line`: a strict-FIFO broker holds a small
+        // request behind a waiting large one, even with a small box free.
+        if (
+          app.bug === "drain-head-of-line" &&
+          waiter.size === "small" &&
+          app.broker.listWaitQueue().some((entry) => entry.size === "large")
+        ) {
+          waiter.held = true;
+          return { ok: true, note: "held-" + seq };
+        }
+        submitQueuedWaiter(app, key, waiter, freeBySizeBefore, largeWaiterBefore);
         await drainMicrotasks();
         return { ok: true, note: "queued-" + seq };
+      }
+      case "EndQueuedCaller": {
+        const waiter = app.queuedWaiters.get(String(action.seq));
+        if (!waiter || waiter.resolved !== undefined) return { ok: true, note: "already settled" };
+        // Planted bug `abort-keeps-waiter` is the pre-#240 plugin: no abort
+        // signal reaches the queue, no session-end hook, no withdraw call.
+        const leaky = app.bug === "abort-keeps-waiter";
+        const gone = (target: QueuedWaiter): void => {
+          if (target.resolved === undefined && target.callerGone === undefined) {
+            target.callerGone = { how: action.how, atMs: app.nowMs };
+          }
+        };
+        if (action.how === "abort") {
+          gone(waiter);
+          if (waiter.held) waiter.resolved = { ok: false, selected: null, task: null, reason: "caller aborted before submit", ranked: [], excluded: [] };
+          waiter.controller?.abort();
+        } else if (action.how === "cancel_wait") {
+          gone(waiter);
+          if (waiter.held) waiter.resolved = { ok: false, selected: null, task: null, reason: "withdrawn before submit", ranked: [], excluded: [] };
+          const entry = app.broker.listWaitQueue().find((e) => e.title === waiter.request.title);
+          if (entry && !leaky) app.broker.cancelWait({ id: entry.id });
+        } else {
+          for (const other of app.queuedWaiters.values()) {
+            if (other.session !== waiter.session || other.resolved !== undefined) continue;
+            gone(other);
+            if (other.held) other.resolved = { ok: false, selected: null, task: null, reason: "session ended before submit", ranked: [], excluded: [] };
+          }
+          if (!leaky) app.broker.handleSessionEvent?.("interrupted", waiter.session);
+        }
+        await drainMicrotasks();
+        return { ok: true, note: action.how + "-" + action.seq };
       }
       case "DrainQueue": {
         // Planted bug: the buggy drain serves a repeat caller ahead of fair order.
         if (app.bug === "queue-unfair-fifo") tryPlantedUnfairDrain(app);
+        // Planted `drain-head-of-line`: held small requests go in only once no large waiter is ahead.
+        if (app.bug === "drain-head-of-line" && !app.broker.listWaitQueue().some((entry) => entry.size === "large")) {
+          for (const [key, waiter] of app.queuedWaiters) {
+            if (!waiter.held || waiter.resolved !== undefined) continue;
+            waiter.held = false;
+            submitQueuedWaiter(app, key, waiter, { small: 0, large: 0 }, false);
+          }
+        }
         app.broker.drainWaitQueue();
         await drainMicrotasks();
         return { ok: true };
@@ -4572,6 +4709,22 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
       { op: "DrainQueue" },
       unresolvedQueue.length > 0 ? (unfairQueue ? 10 : 4) : 1,
     ));
+    // #240: a queued pick's caller goes away (job cancelled, withdrawn, session
+    // ended), and a large waiter must never hold back small work.
+    const abortBug = app.bug === "abort-keeps-waiter";
+    const holBug = app.bug === "drain-head-of-line";
+    for (const waiter of unresolvedQueue.slice(0, 3)) {
+      for (const how of ["abort", "cancel_wait", "session_end"] as const) {
+        out.push(choice<FleetAction>({ op: "EndQueuedCaller", seq: waiter.seq, how }, abortBug ? 12 : 1));
+      }
+    }
+    if (abortBug) {
+      out.push(choice<FleetAction>({ op: "QueuePick", session: ses, isLong: false, waitMs: 600_000, size: "large" }, 20));
+    }
+    if (holBug) {
+      out.push(choice<FleetAction>({ op: "QueuePick", session: ses, isLong: false, waitMs: 600_000, size: "large" }, 30));
+      out.push(choice<FleetAction>({ op: "QueuePick", session: ses, isLong: false, waitMs: 600_000, size: "small" }, 20));
+    }
     if (unfairQueue) {
       // Enqueue A1, A2, B1 on a full fleet, then free exactly one box: the fair
       // broker grants A1, and a buggy one serves A2 ahead of B1.
@@ -5064,6 +5217,8 @@ export default test<FleetAction, ModelState, { fleet: typeof fleetHost }>({
     assert(s.pollerHealthViolations.length === 0, `poller-health-honest:${s.pollerHealthViolations[0] ?? ""}`);
     assert(s.stuckProbeViolations.length === 0, `stuck-probe-evicted:${s.stuckProbeViolations[0] ?? ""}`);
     assert(s.pinnedMismatchViolations.length === 0, `pinned-mismatch-fails-fast:${s.pinnedMismatchViolations[0] ?? ""}`);
+    assert(s.waiterLifetimeViolations.length === 0, `no-waiter-outlives-caller:${s.waiterLifetimeViolations[0] ?? ""}`);
+    assert(s.blockedWhileFreeViolations.length === 0, `never-blocked-while-free:${s.blockedWhileFreeViolations[0] ?? ""}`);
     assert(s.claimKeyViolations.length === 0, `claim-key-live-and-matching:${s.claimKeyViolations[0] ?? ""}`);
     assert(
       s.committedBoxViolations.length === 0,
