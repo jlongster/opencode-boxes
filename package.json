@@ -1,9 +1,8 @@
 {
-  "name": "opencode-machines-plugin",
+  "name": "opencode-boxes",
   "version": "0.3.0",
-  "private": true,
   "type": "module",
-  "description": "OpenCode server + Rune desktop plugin for tracking boxes, load, task leases, worktree GC, and multi-repo checkouts/commits in SQLite.",
+  "description": "OpenCode plugin for running agent work on a fleet of worker boxes: tracks boxes, load, task leases (boxes.pick/claim/release), worktree GC, and multi-repo checkouts/commits in SQLite, with a Rune desktop panel.",
   "exports": {
     ".": "./server.ts",
     "./server": "./server.ts"

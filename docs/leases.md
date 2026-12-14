@@ -1,6 +1,6 @@
 # Box Lease Rules & Cgroup Isolation
 
-This document is the authoritative contract for `/root/projects/opencode-machines-plugin`. Both the plugin (`server/`) and the Tear model (`mbt/fleet.tear.ts`) must match these rules.
+This document is the authoritative contract for this plugin. Both the plugin (`server/`) and the Tear model (`mbt/fleet.tear.ts`) must match these rules.
 
 ## Core Principles
 

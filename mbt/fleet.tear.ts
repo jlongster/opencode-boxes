@@ -7,8 +7,8 @@
  * broker crash/restarts onto the exact same SQLite WAL database.
  *
  * Run:
- *   ~/projects/tear/target/release/tear test /root/projects/opencode-machines-plugin/mbt/fleet.tear.ts --runs 300 --jobs 1
- *   ~/projects/tear/target/release/tear test /root/projects/opencode-machines-plugin/mbt/fleet.tear.ts --plant-bug --jobs 1
+ *   ~/projects/tear/target/release/tear test mbt/fleet.tear.ts --runs 300 --jobs 1
+ *   ~/projects/tear/target/release/tear test mbt/fleet.tear.ts --plant-bug --jobs 1
  */
 import path from "node:path";
 import { mkdirSync, rmSync } from "node:fs";
