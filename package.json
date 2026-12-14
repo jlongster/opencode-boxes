@@ -9,5 +9,6 @@
   },
   "scripts": {
     "test": "bun test server/"
-  }
+  },
+  "license": "MIT"
 }

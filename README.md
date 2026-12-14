@@ -30,3 +30,7 @@ Workers are the machines paired with your OpenCode server (`opencode machine add
 ```sh
 bun test server/
 ```
+
+## License
+
+MIT
