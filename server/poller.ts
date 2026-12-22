@@ -809,7 +809,9 @@ export function createBroker(
     )
   }
 
-  function shouldScanRepos(box: BoxRow, repos: boolean | undefined, atMs: number): boolean {
+  function shouldScanRepos(box: BoxRow, repos: boolean | undefined, atMs: number, named: boolean): boolean {
+    // The master hosts the OpenCode server, so its checkouts are only scanned on explicit request.
+    if (isMasterBox(box) && !(named && repos === true)) return false
     if (repos === true) return true
     if (box.last_repo_scan_ms === null) return true
     return atMs - box.last_repo_scan_ms >= TIER_B_INTERVAL_MS
@@ -989,7 +991,7 @@ export function createBroker(
         // parallel while one slow checkout scan never delays the others. A
         // periodic tick (no explicit `repos`) never waits on a checkout scan:
         // a slow git walk must not hold this box in `inFlightA`.
-        if (shouldScanRepos(box, opts.repos, atMs)) {
+        if (shouldScanRepos(box, opts.repos, atMs, opts.boxKey !== undefined)) {
           if (opts.repos === undefined) {
             void refreshRepos(box.key, opts.targetPath).catch(() => {
               // The next tick retries; a scan failure is not a probe failure.

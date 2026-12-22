@@ -183,11 +183,11 @@ describe("refresh", () => {
     expect(db.listCheckouts({ boxKey: "builder" }).map((c) => c.repo_slug)).toContain("acme/beta")
     expect(db.listCheckouts({ boxKey: "down" })).toHaveLength(0)
 
-    // Each of the three probed boxes ran both scripts.
+    // Every probed box ran Tier A; the master skips Tier B unless it is named.
     for (const key of ["local", "mac", "builder"]) {
       const scripts = calls.filter((call) => call.boxKey === key)
       expect(scripts.some((call) => call.script.includes("disk_free="))).toBe(true)
-      expect(scripts.some((call) => call.script.includes("emit_repo"))).toBe(true)
+      expect(scripts.some((call) => call.script.includes("emit_repo"))).toBe(key !== "local")
     }
     expect(calls.some((call) => call.boxKey === "down")).toBe(false)
   })
