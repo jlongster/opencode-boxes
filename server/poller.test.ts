@@ -989,6 +989,27 @@ describe("shell lifecycle", () => {
     expect(db.getTask(taskId)?.heartbeat_at_ms).toBe(clock.now())
   })
 
+  test("a late release and shell exit leave an expired lease and its replacement alone", async () => {
+    const { broker, db, clock, taskId, killAttempts } = await readyTask({}, { grace_sec: 5 })
+    clock.advance(10_000)
+    await broker.refresh({ repos: false })
+    await broker.reapTasks()
+    const expired = db.getTask(taskId)!
+    expect(expired.status).toBe("expired")
+
+    const replacement = broker.pick({ title: "replacement" })
+    expect(replacement.ok).toBe(true)
+    const attempts = killAttempts()
+    clock.advance(5_000)
+    broker.release(taskId, { status: "failed", error: "late retry" })
+    expect(db.getTask(taskId)).toEqual(expired)
+    db.recordShellExit(taskId, 1, expired.ended_at_ms! + 6_000)
+    expect(db.getTask(taskId)).toEqual(expired)
+    expect(db.getBox("mac")?.needs_clean).toBe(0)
+    expect(killAttempts()).toBe(attempts)
+    expect(db.getTask(replacement.task!.id)?.status).toBe("claimed")
+  })
+
   test("an idle pick expires after grace_sec, marks needs_clean, cleans and clears it", async () => {
     const { broker, db, taskId, clock, killAttempts } = await readyTask(
       { killFailures: 2 },

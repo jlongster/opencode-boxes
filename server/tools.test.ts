@@ -521,6 +521,25 @@ describe("RPC handlers", () => {
     for (const name of EXPECTED_METHODS) expect(typeof (handlers as any)[name]).toBe("function")
   })
 
+  test("release retries return the original outcome without repeating cleanup", async () => {
+    const { broker } = createFakeBroker()
+    const original = { ...TASK, status: "done" }
+    let cleanups = 0
+    broker.release = () => null
+    broker.db.getTask = (id: string) => id === TASK.id ? original : null
+    broker.cleanupTask = async () => ++cleanups
+
+    const rpc = createRpcHandlers(broker)
+    const input = { task_id: TASK.id, status: "failed" as const }
+    expect(await rpc.release(input)).toEqual({ ok: true, task: original })
+    expect(await rpc.release({ task_id: "missing" })).toEqual({ ok: false, task: null })
+    const tool = createToolDefinitions(broker).find((definition) => definition.name === "release")!
+    const result = await (tool.execute as any)(input, {})
+    expect(result.output.ok).toBe(true)
+    expect(result.output.task.status).toBe("done")
+    expect(cleanups).toBe(0)
+  })
+
   test("dispatches to the broker, converting ram_mb and mapping snake_case", async () => {
     const { broker, calls } = createFakeBroker()
     const handlers = createRpcHandlers(broker)

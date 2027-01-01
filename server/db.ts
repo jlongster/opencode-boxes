@@ -1374,7 +1374,7 @@ export class FleetDb {
          heartbeat_at_ms = ?,
          last_exit_code = ?,
          lease_expires_at_ms = ? + COALESCE(grace_sec, ?) * 1000
-       WHERE id = ?`,
+       WHERE id = ? AND status IN ('claimed','running')`,
       nowMs,
       exitCode,
       nowMs,
@@ -1400,6 +1400,7 @@ export class FleetDb {
     )
   }
 
+  /** Return a row only to the caller that ended the lease and owns cleanup. */
   releaseTask(
     id: string,
     opts: { status?: "done" | "failed" | "cancelled" | "expired"; error?: string | null; nowMs?: number } = {},
@@ -1408,7 +1409,7 @@ export class FleetDb {
 
     return this.atomic(() => {
       const task = this.getTask(id)
-      if (!task) return null
+      if (!task || (task.status !== "claimed" && task.status !== "running")) return null
 
       const status: TaskStatus = opts.status ?? "done"
       this.sqlRun(
