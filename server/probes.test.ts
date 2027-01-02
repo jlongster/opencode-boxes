@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, expect, test } from "bun:test"
 import {
   buildTierBScript,
@@ -191,21 +195,27 @@ describe("Tier B", () => {
     return ["REPO", path, common, remote, branch, head, dirty, count, worktree].join("\t")
   }
 
-  test("targeted scan finds the headroom checkout", () => {
-    const root = "/root/projects/headroom"
-    const entries = parseTierB(runSh(buildTierBScript([root], root)))
-
-    expect(entries).toHaveLength(1)
-    const entry = entries[0] as TierBEntry
-    expect(entry.path.endsWith("/headroom")).toBe(true)
-    expect(entry.repo_slug).toContain("headroom")
-    expect(entry.repo_slug).toContain("/")
-    expect(entry.head_sha).toMatch(/^[0-9a-f]{40}$/)
-    expect(entry.head_sha).not.toBe("UNBORN")
-    expect(entry.common_git_dir?.endsWith("/.git")).toBe(true)
-    expect([0, 1]).toContain(entry.dirty)
-    expect(entry.dirty_count).toBeGreaterThanOrEqual(0)
-    expect([0, 1]).toContain(entry.is_worktree)
+  test("targeted scan finds a clean checkout", () => {
+    const root = mkdtempSync(join(tmpdir(), "boxes-probe-"))
+    try {
+      const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim()
+      git("init", "-q")
+      git("remote", "add", "origin", "https://github.com/example/fixture.git")
+      git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false",
+        "commit", "--allow-empty", "-qm", "fixture")
+      const entries = parseTierB(runSh(buildTierBScript([root], root)))
+      expect(entries).toHaveLength(1)
+      const entry = entries[0]!
+      expect(realpathSync(entry.path)).toBe(realpathSync(root))
+      expect(entry.repo_slug).toBe("example/fixture")
+      expect(entry.head_sha).toBe(git("rev-parse", "HEAD"))
+      expect(entry.common_git_dir?.endsWith("/.git")).toBe(true)
+      expect(entry.dirty).toBe(0)
+      expect(entry.dirty_count).toBe(0)
+      expect(entry.is_worktree).toBe(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test("parses detached HEAD, unborn, worktrees, dirty counts, fallbacks and dedup", () => {
