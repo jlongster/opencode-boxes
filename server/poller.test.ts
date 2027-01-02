@@ -3235,6 +3235,10 @@ describe("remote tool activity", () => {
     expect((await f.broker.reapTasks()).expired).toBe(0)
     expect(f.db.getTask(t1)?.status).toBe("claimed")
 
+    const live = f.broker.snapshot(0)
+    expect(live.boxes.find((box) => box.key === "worker-1")?.claims[0]?.grace_remaining_sec).toBeNull()
+    expect(live.stats?.claims.active_idle_sec_total).toBe(0)
+
     f.clock.advance(5_000)
     await f.broker.endToolActivity!({ callId: "c2", sessionId: "ses_owner", boxKeys: ["worker-1"] })
     const endAt = f.clock.now()

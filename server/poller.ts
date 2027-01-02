@@ -645,7 +645,10 @@ export function createBroker(
     }
   }
 
-  function hasTrackedRunningShell(taskId: string): boolean {
+  function hasTrackedWork(taskId: string): boolean {
+    for (const entry of inFlightToolCalls.values()) {
+      if (!entry.ended && entry.taskIds.has(taskId)) return true
+    }
     for (const entry of runningShells.values()) {
       if (entry.taskId === taskId) return true
     }
@@ -767,6 +770,9 @@ export function createBroker(
     })
     const activeShellTaskIds = new Set<string>()
     for (const entry of runningShells.values()) activeShellTaskIds.add(entry.taskId)
+    for (const entry of inFlightToolCalls.values()) {
+      if (!entry.ended) for (const id of entry.taskIds) activeShellTaskIds.add(id)
+    }
     const sizeByBoxId = new Map<number, BoxSize>()
     const boxes = base.boxes.map((box) => {
       const latest = box.latest
@@ -1900,7 +1906,7 @@ export function createBroker(
     const atMs = now()
     // Releasing a manual pick while a tracked shell is still running is not
     // trailing idle time; recordActivity is a no-op on already-terminal tasks.
-    if (hasTrackedRunningShell(taskId)) db.recordActivity(taskId, atMs)
+    if (hasTrackedWork(taskId)) db.recordActivity(taskId, atMs)
     const task = db.releaseTask(taskId, { ...opts, nowMs: atMs })
     if (!task) return null
     // Rule 6: every lease end flags the box and sweeps the task's slice,
