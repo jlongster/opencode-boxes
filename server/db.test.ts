@@ -446,8 +446,29 @@ describe("shell lifecycle", () => {
     const legacy = db.claimTask({ boxId: box.id, title: "legacy", mode: "readonly", nowMs: BASE })
     const raw = (db as unknown as { db: Database }).db
     raw.prepare("UPDATE _fleet_task SET grace_sec = NULL WHERE id = ?").run(legacy.task.id)
-    db.recordActivity(legacy.task.id, BASE + 1_000)
+    expect(db.recordActivity(legacy.task.id, BASE + 1_000)).toBe(true)
     expect(db.getTask(legacy.task.id)?.lease_expires_at_ms).toBe(BASE + 1_000 + DEFAULT_GRACE_SEC * 1000)
+  })
+
+  test("recordActivity is monotonic and never mutates any terminal lease status", () => {
+    const db = openDb()
+    const box = db.registerBox({ key: "w1", name: "w1", transport: "ssh" })
+    const live = db.claimTask({ boxId: box.id, title: "live", graceSec: 30, nowMs: BASE }).task
+    expect(db.recordActivity(live.id, BASE + 10_000)).toBe(true)
+    expect(db.recordActivity(live.id, BASE + 5_000)).toBe(false)
+    expect(db.getTask(live.id)?.heartbeat_at_ms).toBe(BASE + 10_000)
+    expect(db.getTask(live.id)?.lease_expires_at_ms).toBe(BASE + 40_000)
+    // Equal timestamp is still accepted (same-millisecond start/end).
+    expect(db.recordActivity(live.id, BASE + 10_000)).toBe(true)
+
+    for (const status of ["done", "failed", "cancelled", "expired"] as const) {
+      const task = db.claimTask({ boxId: box.id, title: status, mode: "readonly", graceSec: 30, nowMs: BASE }).task
+      if (status === "expired") db.expireTask(task.id, BASE + 2_000, "expired")
+      else db.releaseTask(task.id, { status, error: status === "failed" ? "boom" : null, nowMs: BASE + 2_000 })
+      const snapshot = db.getTask(task.id)
+      expect(db.recordActivity(task.id, BASE + 50_000)).toBe(false)
+      expect(db.getTask(task.id)).toEqual(snapshot)
+    }
   })
 })
 

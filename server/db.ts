@@ -1609,18 +1609,23 @@ export class FleetDb {
 
   /**
    * Keep a live lease warm without touching progress marks or a hung flag: the
-   * session is active (a command runs, or it is between commands).
+   * session is active (a command or remote file tool runs, or just finished).
+   * Never mutates a terminal lease and never moves `heartbeat_at_ms` backwards
+   * when an older async update arrives late.
    */
-  recordActivity(taskId: string, nowMs: number): void {
-    this.sqlRun(
-      `UPDATE _fleet_task SET
-         heartbeat_at_ms = ?,
-         lease_expires_at_ms = ? + COALESCE(grace_sec, ?) * 1000
-       WHERE id = ? AND status IN ('claimed','running')`,
-      nowMs,
-      nowMs,
-      DEFAULT_GRACE_SEC,
-      taskId,
+  recordActivity(taskId: string, nowMs: number): boolean {
+    return (
+      this.sqlRun(
+        `UPDATE _fleet_task SET
+           heartbeat_at_ms = ?,
+           lease_expires_at_ms = ? + COALESCE(grace_sec, ?) * 1000
+         WHERE id = ? AND status IN ('claimed','running') AND heartbeat_at_ms <= ?`,
+        nowMs,
+        nowMs,
+        DEFAULT_GRACE_SEC,
+        taskId,
+        nowMs,
+      ) > 0
     )
   }
 

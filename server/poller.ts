@@ -112,6 +112,11 @@ const MAX_QUEUE_WAIT_MS = 1_800_000
 const SESSION_TITLE_CACHE_MAX = 500
 /** How long `snapshotWithTitles()` waits for fresh titles before answering anyway. */
 const SNAPSHOT_TITLE_TIMEOUT_MS = 1_500
+/** Bounds on in-memory remote tool activity tracking so a lost end event cannot leak memory. */
+const MAX_IN_FLIGHT_TOOL_CALLS = 1_000
+const MAX_ACTIVE_EXECUTES = 1_000
+const MAX_RECENT_TOOL_CALLS = 1_000
+const MAX_RECENT_ENDED_JOBS = 500
 
 /** Default SQLite location, shared with the rest of the plugin. */
 const DEFAULT_DB_PATH = path.join(homedir(), ".local/share/opencode-machines/fleet.db")
@@ -147,6 +152,53 @@ interface RunningShell {
 interface RecentExit {
   readonly exitCode: number | null
   readonly atMs: number
+}
+
+/** A remote file/transfer tool call starting against one or more worker boxes. */
+export interface ToolActivityInfo {
+  readonly callId?: string
+  readonly sessionId?: string
+  readonly messageId?: string
+  readonly boxKeys: readonly string[]
+  /** True when the call runs nested inside an outer Code Mode `execute` call. */
+  readonly nested?: boolean
+}
+
+/** A remote file/transfer tool call finishing (completed, failed, or redirected). */
+export interface ToolActivityEndInfo {
+  readonly callId?: string
+  readonly sessionId?: string
+  readonly boxKeys?: readonly string[]
+  /** Defaults to true; pass false when a call was renamed away from remote file tools. */
+  readonly refresh?: boolean
+}
+
+/** An in-flight remote file/transfer tool call holding matching manual leases. */
+interface ActiveToolCall {
+  readonly callId: string
+  readonly sessionId: string
+  readonly messageId: string | null
+  readonly nested: boolean
+  readonly boxKeys: Set<string>
+  readonly taskIds: Set<string>
+  /** Tasks released/expired while this call's lineage lookup was still running. */
+  readonly releasedTaskIds: Set<string>
+  readonly startedAtMs: number
+  /** Background Code Mode job id when a top-level call moved to the background. */
+  jobId: string | null
+  resolving: boolean
+  pending: Promise<void> | null
+  ended: boolean
+  endedAtMs: number | null
+  refreshOnEnd: boolean
+}
+
+/** An outer Code Mode `execute` call, used to scope nested calls and background jobs. */
+interface ActiveExecuteCall {
+  readonly callId: string
+  readonly sessionId: string
+  readonly messageId: string
+  jobId: string | null
 }
 
 /** One queued `pickOrWait` caller, held until a fair drain can grant it a box. */
@@ -196,7 +248,7 @@ export interface FleetBroker {
    * waiter a session owns. Each withdrawn caller gets `ok: false` at once.
    */
   cancelWait(selector: { id?: string; claim_key?: string; session_id?: string }, reason?: string): readonly WaitQueueEntry[]
-  /** A session ended (deleted, interrupted or failed): withdraw every waiter it owns. */
+  /** A session ended (deleted, interrupted or failed): withdraw its waiters and settle non-surviving tool calls. */
   handleSessionEvent?(type: "deleted" | "interrupted" | "failed", sessionId: string): number
   /** Try to grant queued waiters against current capacity. */
   drainWaitQueue(): void
@@ -221,6 +273,35 @@ export interface FleetBroker {
    * no claim matches or the box cannot scope it.
    */
   wrapShellCommandForSession?(boxKey: string, sessionId: string | undefined, command: string): Promise<string>
+  /**
+   * Record the start of a remote file/transfer tool call (`edit`, `write`,
+   * `patch`, `machine.copy`). Refreshes matching live manual leases owned by
+   * `sessionId` (or an ancestor) and holds them across reaper passes until the
+   * call settles. Without `callId`, refreshes once without holding.
+   */
+  beginToolActivity?(info: ToolActivityInfo): Promise<readonly string[]>
+  /**
+   * Settle an in-flight remote tool call on completion, error, or redirect and
+   * refresh the still-live manual leases it bound to. When `callId` was never
+   * seen (e.g. after a plugin reload), refreshes matching live manual leases
+   * for `boxKeys` and `sessionId` if `refresh` is not false.
+   */
+  endToolActivity?(info: ToolActivityEndInfo): Promise<readonly string[]>
+  /**
+   * Track an outer Code Mode `execute` call so nested remote tool calls that
+   * never receive `execute.after` (interrupt, permission decline defect, or a
+   * later `execute.before` rejection) clear when the script settles, and
+   * backgrounded scripts survive foreground turn interruptions.
+   */
+  beginExecuteCall?(info: { callId: string; sessionId: string; messageId: string }): void
+  /**
+   * Settle a top-level tool call or `execute` script from `session.tool.success`
+   * / `session.tool.failed` (or `execute.after` for `execute`). A `success`
+   * with `jobId` means the call moved to the background and remains in flight.
+   */
+  handleToolEvent?(type: "success" | "failed", info: { callId: string; jobId?: string }): void
+  /** Settle a backgrounded Code Mode job once `experimental.job.updated` leaves `running`. */
+  handleJobEvent?(info: { jobId: string; status: "running" | "completed" | "error" | "cancelled" }): void
   handleShellEvent(type: "created" | "exited" | "deleted", info: ShellEventInfo): void
   /** One owner view of the fleet: boxes with flat status/claim fields, wait queue and sizing stats. */
   snapshot(historyLimit?: number, statsWindowMs?: number): FleetSnapshot
@@ -450,6 +531,14 @@ export function createBroker(
   const unattachedShells = new Map<string, { id: string; boxKey: string; sessionId: string; startedAtMs: number }>()
   /** Recent shell exits, oldest first, capped at 200: fills the gap while a lineage lookup resolves. */
   const recentExits = new Map<string, RecentExit>()
+  /** In-flight remote file/transfer tool calls, keyed by OpenCode tool call id. */
+  const inFlightToolCalls = new Map<string, ActiveToolCall>()
+  /** In-flight outer Code Mode `execute` calls, keyed by OpenCode tool call id. */
+  const activeExecutes = new Map<string, ActiveExecuteCall>()
+  /** Recently settled/detached tool call ids so duplicate or late ends never hit a replacement lease. */
+  const recentEndedToolCalls = new Set<string>()
+  /** Recently finished Code Mode job ids in case a job-end event beats `session.tool.success`. */
+  const recentEndedJobs = new Set<string>()
   /** Session parent ids are immutable once a session exists, so results can be cached for the process lifetime. */
   const sessionParentCache = new Map<string, string | null>()
   /** Session titles for `boxes.list`, bounded at SESSION_TITLE_CACHE_MAX entries. */
@@ -1640,9 +1729,30 @@ export function createBroker(
     return withdrawn
   }
 
-  /** A session that ended can no longer use a box: its waiters leave the queue. */
+  /** A session that ended withdraws its waiters and clears tool calls that cannot outlive it. */
   function handleSessionEvent(type: "deleted" | "interrupted" | "failed", sessionId: string): number {
     if (!sessionId) return 0
+    const atMs = now()
+    // Deleting a session cancels its background jobs too; an interrupted or
+    // failed turn only stops foreground work, leaving detached jobs running.
+    const includeBackground = type === "deleted"
+    let touched = false
+    for (const [callId, exec] of [...activeExecutes]) {
+      if (exec.sessionId !== sessionId) continue
+      if (!includeBackground && exec.jobId !== null) continue
+      activeExecutes.delete(callId)
+    }
+    for (const entry of [...inFlightToolCalls.values()]) {
+      if (entry.sessionId !== sessionId) continue
+      if (!includeBackground) {
+        if (entry.jobId !== null) continue
+        if (entry.nested && entry.messageId && hasActiveExecuteForMessage(sessionId, entry.messageId, true)) {
+          continue
+        }
+      }
+      if (settleActiveToolCall(entry, true, atMs).length > 0) touched = true
+    }
+    if (touched) emit()
     return cancelWait({ session_id: sessionId }, "queue wait withdrawn: session " + type).length
   }
 
@@ -1821,6 +1931,7 @@ export function createBroker(
         if (oldest) unattachedShells.delete(oldest)
       }
     }
+    detachToolActivityForTask(taskId)
     drainWaitQueue()
     emit()
     kickRepos(task.box_key)
@@ -1894,6 +2005,326 @@ export function createBroker(
     return wrapCommandInTaskScope(match.id, command, { dockerProxy: true, os: box.os })
   }
 
+  function rememberBounded(set: Set<string>, value: string, max: number): void {
+    set.delete(value)
+    set.add(value)
+    while (set.size > max) {
+      const oldest = set.values().next().value
+      if (oldest === undefined) break
+      set.delete(oldest)
+    }
+  }
+
+  function uniqueWorkerBoxKeys(boxKeys: readonly string[] | undefined): string[] {
+    if (!Array.isArray(boxKeys)) return []
+    const seen = new Set<string>()
+    for (const raw of boxKeys) {
+      if (typeof raw !== "string") continue
+      const key = raw.trim()
+      if (!key || key === "local") continue
+      seen.add(key)
+    }
+    return [...seen]
+  }
+
+  function isLiveManualTask(task: TaskRow | null): task is TaskRow {
+    return task !== null && task.shell_id === null && (task.status === "claimed" || task.status === "running")
+  }
+
+  /** Refresh a live manual (`boxes.pick`) lease without altering shell exit state or terminal rows. */
+  function touchManualTask(taskId: string, atMs: number): boolean {
+    if (!isLiveManualTask(db.getTask(taskId))) return false
+    return db.recordActivity(taskId, atMs)
+  }
+
+  /** Drop a finished task from in-flight tool calls so late completions never revive or retarget it. */
+  function detachToolActivityForTask(taskId: string): void {
+    for (const [callId, entry] of [...inFlightToolCalls]) {
+      const had = entry.taskIds.delete(taskId)
+      if (entry.resolving) entry.releasedTaskIds.add(taskId)
+      if (had && !entry.resolving && entry.taskIds.size === 0) {
+        entry.ended = true
+        entry.refreshOnEnd = false
+        inFlightToolCalls.delete(callId)
+        rememberBounded(recentEndedToolCalls, callId, MAX_RECENT_TOOL_CALLS)
+      }
+    }
+  }
+
+  function settleActiveToolCall(entry: ActiveToolCall, refresh: boolean, atMs: number): string[] {
+    if (entry.ended) return []
+    entry.ended = true
+    entry.endedAtMs = atMs
+    entry.refreshOnEnd = refresh
+    inFlightToolCalls.delete(entry.callId)
+    rememberBounded(recentEndedToolCalls, entry.callId, MAX_RECENT_TOOL_CALLS)
+    if (!refresh) return []
+    const touched: string[] = []
+    for (const taskId of entry.taskIds) {
+      if (entry.releasedTaskIds.has(taskId)) continue
+      if (touchManualTask(taskId, atMs)) touched.push(taskId)
+    }
+    return touched
+  }
+
+  function hasActiveExecuteForMessage(sessionId: string, messageId: string, backgroundOnly = false): boolean {
+    for (const exec of activeExecutes.values()) {
+      if (exec.sessionId !== sessionId || exec.messageId !== messageId) continue
+      if (!backgroundOnly || exec.jobId !== null) return true
+    }
+    return false
+  }
+
+  function settleOrphanedNestedCalls(sessionId: string, messageId: string, atMs: number): boolean {
+    if (hasActiveExecuteForMessage(sessionId, messageId)) return false
+    let touched = false
+    for (const entry of [...inFlightToolCalls.values()]) {
+      if (!entry.nested || entry.sessionId !== sessionId || entry.messageId !== messageId) continue
+      if (settleActiveToolCall(entry, true, atMs).length > 0) touched = true
+    }
+    return touched
+  }
+
+  async function hasInFlightToolActivity(task: TaskRow): Promise<boolean> {
+    for (const entry of inFlightToolCalls.values()) {
+      if (!entry.ended && entry.taskIds.has(task.id)) return true
+    }
+    // Wait for any in-flight lineage lookup on this box so a descendant call
+    // cannot lose the lease in the gap before its parent chain resolves.
+    const pending: Promise<void>[] = []
+    for (const entry of inFlightToolCalls.values()) {
+      if (
+        !entry.ended &&
+        entry.resolving &&
+        entry.pending &&
+        entry.boxKeys.has(task.box_key) &&
+        !entry.releasedTaskIds.has(task.id)
+      ) {
+        pending.push(entry.pending)
+      }
+    }
+    if (pending.length === 0) return false
+    await Promise.allSettled(pending)
+    for (const entry of inFlightToolCalls.values()) {
+      if (!entry.ended && entry.taskIds.has(task.id)) return true
+    }
+    return false
+  }
+
+  async function beginToolActivity(info: ToolActivityInfo): Promise<readonly string[]> {
+    const sessionId = typeof info?.sessionId === "string" && info.sessionId.length > 0 ? info.sessionId : undefined
+    if (!sessionId) return []
+    const callId = typeof info.callId === "string" && info.callId.length > 0 ? info.callId : undefined
+    if (callId && (recentEndedToolCalls.has(callId) || inFlightToolCalls.has(callId))) return []
+
+    const boxKeys = uniqueWorkerBoxKeys(info.boxKeys)
+    if (boxKeys.length === 0) return []
+
+    const startedAtMs = now()
+    const directTasks: TaskRow[] = []
+    const lineageTasks: TaskRow[] = []
+    for (const boxKey of boxKeys) {
+      const box = db.getBox(boxKey)
+      if (!box || isMasterBox(box)) continue
+      for (const task of db.listTasks({ boxKey, activeOnly: true })) {
+        if (task.shell_id !== null || !task.owner_session) continue
+        if (task.owner_session === sessionId) directTasks.push(task)
+        else lineageTasks.push(task)
+      }
+    }
+    if (directTasks.length === 0 && lineageTasks.length === 0) {
+      if (callId) rememberBounded(recentEndedToolCalls, callId, MAX_RECENT_TOOL_CALLS)
+      return []
+    }
+
+    // Without a call id there is no end hook to pair with: refresh once only.
+    if (!callId) {
+      const touched: string[] = []
+      for (const task of directTasks) {
+        if (touchManualTask(task.id, startedAtMs)) touched.push(task.id)
+      }
+      for (const task of lineageTasks) {
+        if (!(await isSessionOwnedBy(sessionId, task.owner_session))) continue
+        if (stopped) break
+        if (touchManualTask(task.id, now())) touched.push(task.id)
+      }
+      if (touched.length > 0) emit()
+      return touched
+    }
+
+    const entry: ActiveToolCall = {
+      callId,
+      sessionId,
+      messageId: typeof info.messageId === "string" && info.messageId.length > 0 ? info.messageId : null,
+      nested: info.nested === true,
+      boxKeys: new Set(boxKeys),
+      taskIds: new Set<string>(),
+      releasedTaskIds: new Set<string>(),
+      startedAtMs,
+      jobId: null,
+      resolving: lineageTasks.length > 0,
+      pending: null,
+      ended: false,
+      endedAtMs: null,
+      refreshOnEnd: true,
+    }
+
+    const matched: string[] = []
+    let anyTouched = false
+    for (const task of directTasks) {
+      entry.taskIds.add(task.id)
+      matched.push(task.id)
+      if (touchManualTask(task.id, startedAtMs)) anyTouched = true
+    }
+
+    // Insert before awaiting lineage so an overlapping end/release/reap sees it.
+    inFlightToolCalls.set(callId, entry)
+    while (inFlightToolCalls.size > MAX_IN_FLIGHT_TOOL_CALLS) {
+      const oldest = inFlightToolCalls.values().next().value
+      if (!oldest) break
+      settleActiveToolCall(oldest, false, startedAtMs)
+    }
+    if (anyTouched) emit()
+
+    if (lineageTasks.length === 0) return matched
+
+    const resolveLineage = async (): Promise<void> => {
+      let lineageTouched = false
+      try {
+        for (const task of lineageTasks) {
+          const owned = await isSessionOwnedBy(sessionId, task.owner_session)
+          if (!owned || stopped || entry.releasedTaskIds.has(task.id)) continue
+          if (entry.ended) {
+            if (entry.refreshOnEnd && touchManualTask(task.id, entry.endedAtMs ?? startedAtMs)) {
+              matched.push(task.id)
+              lineageTouched = true
+            }
+            continue
+          }
+          if (!isLiveManualTask(db.getTask(task.id))) continue
+          entry.taskIds.add(task.id)
+          matched.push(task.id)
+          if (touchManualTask(task.id, now())) lineageTouched = true
+        }
+      } finally {
+        entry.resolving = false
+        entry.pending = null
+        if (!entry.ended && entry.taskIds.size === 0) {
+          inFlightToolCalls.delete(callId)
+          rememberBounded(recentEndedToolCalls, callId, MAX_RECENT_TOOL_CALLS)
+        }
+      }
+      if (lineageTouched) emit()
+    }
+
+    entry.pending = resolveLineage()
+    await entry.pending
+    return matched
+  }
+
+  async function endToolActivity(info: ToolActivityEndInfo): Promise<readonly string[]> {
+    const callId = typeof info?.callId === "string" && info.callId.length > 0 ? info.callId : undefined
+    const refresh = info?.refresh !== false
+    const atMs = now()
+
+    if (callId) {
+      const entry = inFlightToolCalls.get(callId)
+      if (entry) {
+        const touched = settleActiveToolCall(entry, refresh, atMs)
+        if (touched.length > 0) emit()
+        return touched
+      }
+      if (recentEndedToolCalls.has(callId)) return []
+      rememberBounded(recentEndedToolCalls, callId, MAX_RECENT_TOOL_CALLS)
+    }
+
+    if (!refresh) return []
+    const sessionId = typeof info?.sessionId === "string" && info.sessionId.length > 0 ? info.sessionId : undefined
+    if (!sessionId) return []
+    const boxKeys = uniqueWorkerBoxKeys(info?.boxKeys)
+    if (boxKeys.length === 0) return []
+
+    // Unseen call id (for example, after a plugin reload or broker restart):
+    // refresh currently live manual leases owned by the caller or an ancestor.
+    const touched: string[] = []
+    for (const boxKey of boxKeys) {
+      const box = db.getBox(boxKey)
+      if (!box || isMasterBox(box)) continue
+      for (const task of db.listTasks({ boxKey, activeOnly: true })) {
+        if (task.shell_id !== null || !task.owner_session) continue
+        if (task.owner_session !== sessionId && !(await isSessionOwnedBy(sessionId, task.owner_session))) continue
+        if (stopped) return touched
+        if (touchManualTask(task.id, atMs)) touched.push(task.id)
+      }
+    }
+    if (touched.length > 0) emit()
+    return touched
+  }
+
+  function beginExecuteCall(info: { callId: string; sessionId: string; messageId: string }): void {
+    if (!info?.callId || !info.sessionId || !info.messageId) return
+    if (activeExecutes.has(info.callId)) return
+    activeExecutes.set(info.callId, {
+      callId: info.callId,
+      sessionId: info.sessionId,
+      messageId: info.messageId,
+      jobId: null,
+    })
+    while (activeExecutes.size > MAX_ACTIVE_EXECUTES) {
+      const oldest = activeExecutes.keys().next().value
+      if (oldest === undefined) break
+      activeExecutes.delete(oldest)
+    }
+  }
+
+  function handleToolEvent(type: "success" | "failed", info: { callId: string; jobId?: string }): void {
+    const callId = typeof info?.callId === "string" && info.callId.length > 0 ? info.callId : undefined
+    if (!callId) return
+    const jobId = typeof info.jobId === "string" && info.jobId.length > 0 ? info.jobId : undefined
+    const atMs = now()
+    let touched = false
+
+    const entry = inFlightToolCalls.get(callId)
+    if (entry) {
+      if (type === "success" && jobId && !recentEndedJobs.has(jobId)) {
+        entry.jobId = jobId
+      } else if (settleActiveToolCall(entry, true, atMs).length > 0) {
+        touched = true
+      }
+    }
+
+    const exec = activeExecutes.get(callId)
+    if (exec) {
+      if (type === "success" && jobId && !recentEndedJobs.has(jobId)) {
+        exec.jobId = jobId
+      } else {
+        activeExecutes.delete(callId)
+        if (settleOrphanedNestedCalls(exec.sessionId, exec.messageId, atMs)) touched = true
+      }
+    }
+
+    if (touched) emit()
+  }
+
+  function handleJobEvent(info: { jobId: string; status: "running" | "completed" | "error" | "cancelled" }): void {
+    const jobId = typeof info?.jobId === "string" && info.jobId.length > 0 ? info.jobId : undefined
+    if (!jobId || info.status === "running") return
+    rememberBounded(recentEndedJobs, jobId, MAX_RECENT_ENDED_JOBS)
+    const atMs = now()
+    let touched = false
+
+    for (const entry of [...inFlightToolCalls.values()]) {
+      if (entry.jobId !== jobId) continue
+      if (settleActiveToolCall(entry, true, atMs).length > 0) touched = true
+    }
+    for (const [callId, exec] of [...activeExecutes]) {
+      if (exec.jobId !== jobId) continue
+      activeExecutes.delete(callId)
+      if (settleOrphanedNestedCalls(exec.sessionId, exec.messageId, atMs)) touched = true
+    }
+    if (touched) emit()
+  }
+
   /**
    * A host shell event. There are no heartbeats: a shell's lifetime *is* the
    * lease. `created` attaches the shell to a manual claim owned by the same
@@ -1955,6 +2386,7 @@ export function createBroker(
     // Single-shell boxes.run leases release the moment their shell is gone.
     const released = db.releaseTasksByShell(info.id, okExit ? "done" : "failed", atMs)
     for (const task of released) {
+      detachToolActivityForTask(task.id)
       kickRepos(task.box_key)
       // Rule 6 also covers a bound shell that exits on its own: flag the box
       // and sweep whatever the run daemonized before the next pick can see it.
@@ -2397,6 +2829,7 @@ export function createBroker(
               db.recordActivity(task.id, atMs)
             } else if (alive === false) {
               db.expireTask(task.id, atMs, "bound shell missing")
+              detachToolActivityForTask(task.id)
               counts.expired += 1
               if (await cleanExpiredBox(box, task.id)) counts.cleaned += 1
             }
@@ -2422,6 +2855,7 @@ export function createBroker(
               // The API still says "running" but nothing on the box belongs to
               // this task: a phantom shell must not pin a boxes.run lease.
               db.expireTask(task.id, atMs, "phantom running shell (no live cgroup/process on box)")
+              detachToolActivityForTask(task.id)
               counts.expired += 1
               counts.phantom += 1
               if (await cleanExpiredBox(box, task.id)) counts.cleaned += 1
@@ -2552,15 +2986,26 @@ export function createBroker(
           continue
         }
 
+        // Remote file edits and transfers run inside the worker rather than the
+        // task's cgroup slice: hold the lease while any tracked call is live.
+        if (await hasInFlightToolActivity(task)) {
+          if (!isLiveManualTask(db.getTask(task.id))) detachToolActivityForTask(task.id)
+          else touchManualTask(task.id, now())
+          continue
+        }
+
         // Nothing tracked is running. Old leases do not decide anything: the
-        // grace window starts when the last shell exited (or the pick landed).
-        const fresh = db.getTask(task.id) ?? task
+        // grace window starts when the last shell or remote tool call finished
+        // (or the pick landed).
+        const fresh = db.getTask(task.id)
+        if (!isLiveManualTask(fresh)) continue
         const graceMs = (fresh.grace_sec ?? DEFAULT_GRACE_SEC) * 1000
         const idleSince = Math.max(fresh.heartbeat_at_ms, fresh.created_at_ms)
         if (atMs - idleSince < graceMs) continue
 
         if (!isOnline(box, atMs) || isMasterBox(box)) {
           db.expireTask(task.id, atMs, "box offline past grace")
+          detachToolActivityForTask(task.id)
           counts.expired += 1
           continue
         }
@@ -2600,19 +3045,38 @@ export function createBroker(
           if (busy === null) continue
         }
 
+        // Re-check after the async liveness probes: a remote tool call, shell,
+        // or explicit release may have landed while the box was being queried.
+        const afterProbe = db.getTask(task.id)
+        if (!isLiveManualTask(afterProbe)) continue
+        if (await hasInFlightToolActivity(afterProbe)) {
+          if (!isLiveManualTask(db.getTask(task.id))) detachToolActivityForTask(task.id)
+          else touchManualTask(task.id, now())
+          continue
+        }
+        const latest = db.getTask(task.id)
+        if (!isLiveManualTask(latest)) continue
+        const checkAt = now()
+        const latestGraceMs = (latest.grace_sec ?? DEFAULT_GRACE_SEC) * 1000
+        const latestIdleSince = Math.max(latest.heartbeat_at_ms, latest.created_at_ms)
+        if (checkAt - latestIdleSince < latestGraceMs) continue
+
         // Nothing is alive behind the lease.
-        if (fresh.has_run_shell === 1) {
-          const ok = fresh.last_exit_code === 0
+        if (latest.has_run_shell === 1) {
+          const ok = latest.last_exit_code === 0
           // release() already flagged the box and started the sweep; await that
           // same promise instead of running cleanExpiredBox a second time.
-          release(task.id, {
+          const ended = release(task.id, {
             status: ok ? "done" : "failed",
-            error: ok ? null : "exit " + fresh.last_exit_code,
+            error: ok ? null : "exit " + latest.last_exit_code,
           })
-          counts.released += 1
-          if (await waitForClean(box.key, task.id)) counts.cleaned += 1
+          if (ended) {
+            counts.released += 1
+            if (await waitForClean(box.key, task.id)) counts.cleaned += 1
+          }
         } else {
-          db.expireTask(task.id, atMs, "idle past grace with no active work")
+          db.expireTask(task.id, checkAt, "idle past grace with no active work")
+          detachToolActivityForTask(task.id)
           counts.expired += 1
           if (await cleanExpiredBox(box, task.id)) counts.cleaned += 1
         }
@@ -2758,6 +3222,11 @@ export function createBroker(
       return startCleanup(box, taskId)
     },
     wrapShellCommandForSession,
+    beginToolActivity,
+    endToolActivity,
+    beginExecuteCall,
+    handleToolEvent,
+    handleJobEvent,
     handleShellEvent,
     snapshot,
     snapshotWithTitles,

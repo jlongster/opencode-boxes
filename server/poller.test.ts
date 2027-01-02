@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
+import { registerToolHooks } from "../server.ts"
 import { FleetDb } from "./db.ts"
 import { __sharedBrokerRegistryForTests, createBroker, getSharedBroker } from "./poller.ts"
 import type { BoxTransportRunner, PairedMachineInfo, ShellStatusInfo } from "./transport.ts"
@@ -2924,5 +2925,708 @@ describe("sizing visibility", () => {
       } catch {}
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe("remote tool activity", () => {
+  interface ActivityOptions {
+    parents?: Record<string, string | null>
+    parentError?: Set<string>
+    parentGate?: Promise<void>
+    aliveGate?: Promise<void>
+    onAliveProbe?: () => void
+    online?: Set<string>
+    shells?: Map<string, ShellStatusInfo>
+  }
+
+  async function activityFleet(options: ActivityOptions = {}) {
+    let ms = 5_000_000
+    const clock = {
+      now: () => ms,
+      sleep: async (delta: number) => {
+        ms += delta
+      },
+      advance: (delta: number) => {
+        ms += delta
+      },
+    }
+    const online = options.online ?? new Set(["worker-1", "worker-2"])
+    const shells = options.shells ?? new Map<string, ShellStatusInfo>()
+    const counts = { clean: 0, alive: 0 }
+    let shellSeq = 0
+
+    const transport: BoxTransportRunner = {
+      async getServerInfo() {
+        return { hostname: "master-host" }
+      },
+      async listPairedMachines() {
+        return ["worker-1", "worker-2"].map((id) => ({
+          id,
+          status: online.has(id)
+            ? { type: "online", os: "Linux", arch: "x64", version: "2.0.0" }
+            : { type: "offline", os: "Linux", arch: "x64", version: "2.0.0" },
+        })) as PairedMachineInfo[]
+      },
+      async runOnBox(box, script) {
+        if (script.includes("CLEANED=")) {
+          counts.clean += 1
+          return "CLEANED=1\n"
+        }
+        if (script.includes("ALIVE=")) {
+          counts.alive += 1
+          options.onAliveProbe?.()
+          if (options.aliveGate) await options.aliveGate
+          return "ALIVE=0\n"
+        }
+        if (script.includes("BUSY=")) return "BUSY=0\n"
+        if (script.includes("emit_repo")) return ""
+        return tierAOutput(box.key)
+      },
+      async getSessionParent(sessionId: string) {
+        if (options.parentGate) await options.parentGate
+        if (options.parentError?.has(sessionId)) throw new Error("lookup failed")
+        return options.parents?.[sessionId] ?? null
+      },
+      async startShell() {
+        const id = "sh_" + ++shellSeq
+        shells.set(id, { status: "running", exitCode: null })
+        return { id }
+      },
+      async getShell(shellId: string) {
+        return shells.get(shellId) ?? { status: "missing", exitCode: null }
+      },
+      async readShellOutput() {
+        return { output: "", cursor: 0, size: 0 }
+      },
+    }
+
+    const db = openDb()
+    const broker = createBroker({ db, transport, poll: false, now: clock.now, sleep: clock.sleep })
+    await broker.refresh({ repos: false })
+
+    const hooks: Record<string, (event: any) => Promise<void>> = {}
+    const stopHooks = await registerToolHooks(
+      {
+        tool: {
+          hook: async (name: string, handler: any) => {
+            hooks[name] = handler
+            return { dispose: async () => {} }
+          },
+        },
+      },
+      broker,
+    )
+
+    return {
+      broker,
+      db,
+      clock,
+      online,
+      shells,
+      counts,
+      before: (event: any) => hooks["execute.before"]!(event),
+      after: (event: any) => hooks["execute.after"]!(event),
+      stopHooks: stopHooks!,
+    }
+  }
+
+  test("holds a manual lease past grace for in-flight edit, write, and patch, then refreshes on completion", async () => {
+    const f = await activityFleet()
+    const p1 = f.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 60 })
+    const p2 = f.broker.pick({ title: "w2", box: "worker-2", caller_session: "ses_owner", grace_sec: 60 })
+    const t1 = p1.task!.id
+    const t2 = p2.task!.id
+
+    // edit on worker-1 runs for 10 minutes (10x grace) on an online Linux box reporting ALIVE=0.
+    const editEvent = {
+      tool: "edit",
+      id: "call_edit",
+      sessionID: "ses_owner",
+      messageID: "msg_1",
+      codemode: true,
+      info: { name: "edit" },
+      input: { path: "worker-1:/work/a.ts", oldString: "a", newString: "b" },
+    }
+    await f.before(editEvent)
+    // write on worker-2 also runs past grace.
+    const writeEvent = {
+      tool: "write",
+      id: "call_write",
+      sessionID: "ses_owner",
+      messageID: "msg_1",
+      codemode: true,
+      info: { name: "write" },
+      input: { path: "worker-2:~/b.ts", content: "hello" },
+    }
+    await f.before(writeEvent)
+
+    f.clock.advance(600_000)
+    await f.broker.refresh({ repos: false })
+    const mid = await f.broker.reapTasks()
+    expect(mid).toEqual({ released: 0, expired: 0, hung: 0, cleaned: 0, phantom: 0 })
+    expect(f.counts.alive).toBe(0)
+    expect(f.db.getTask(t1)?.status).toBe("claimed")
+    expect(f.db.getTask(t1)?.has_run_shell).toBe(0)
+    expect(f.db.getTask(t1)?.hung_since_ms).toBeNull()
+    expect(f.db.getTask(t1)?.heartbeat_at_ms).toBe(f.clock.now())
+    expect(f.db.getTask(t2)?.lease_expires_at_ms).toBe(f.clock.now() + 60_000)
+
+    f.clock.advance(30_000)
+    await f.after({ ...editEvent, status: "completed", result: { content: [] } })
+    await f.after({ ...writeEvent, status: "completed", result: { content: [] } })
+    const endedAt = f.clock.now()
+    expect(f.db.getTask(t1)?.lease_expires_at_ms).toBe(endedAt + 60_000)
+    expect(f.db.getTask(t2)?.lease_expires_at_ms).toBe(endedAt + 60_000)
+
+    // Multi-box patch (including Move to across boxes) resets and holds both leases again.
+    f.clock.advance(55_000)
+    const patchEvent = {
+      tool: "patch",
+      id: "call_patch",
+      sessionID: "ses_owner",
+      messageID: "msg_2",
+      codemode: true,
+      info: { name: "patch" },
+      input: {
+        patchText: [
+          "*** Begin Patch",
+          "*** Update File: worker-1:/work/a.ts",
+          "*** Move to: worker-2:/work/a.ts",
+          "@@",
+          "-b",
+          "+c",
+          "*** End Patch",
+        ].join("\n"),
+      },
+    }
+    await f.before(patchEvent)
+    f.clock.advance(180_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(0)
+    await f.after({ ...patchEvent, status: "completed", result: { content: [] } })
+
+    // Alive 1s before grace ends, expired 1s after grace ends.
+    f.clock.advance(59_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(0)
+
+    f.clock.advance(2_000)
+    await f.broker.refresh({ repos: false })
+    const done = await f.broker.reapTasks()
+    expect(done.expired).toBe(2)
+    expect(done.cleaned).toBe(2)
+    expect(f.db.getTask(t1)?.status).toBe("expired")
+    expect(f.db.getTask(t2)?.status).toBe("expired")
+  })
+
+  test("machine.copy protects both owned endpoints and leaves an unowned endpoint alone", async () => {
+    const f = await activityFleet()
+    const t1 = f.broker.pick({ title: "src", box: "worker-1", caller_session: "ses_owner", grace_sec: 60 }).task!.id
+    const t2 = f.broker.pick({ title: "dst", box: "worker-2", caller_session: "ses_owner", grace_sec: 60 }).task!.id
+
+    const copy = {
+      tool: "machine_copy",
+      info: { name: "copy", options: { namespace: "machine" } },
+      id: "call_copy_both",
+      sessionID: "ses_owner",
+      messageID: "msg_1",
+      codemode: true,
+      input: { from: "worker-1:/data/big.bin", to: "worker-2:~/big.bin" },
+    }
+    await f.before(copy)
+    f.clock.advance(1_800_000)
+    await f.broker.refresh({ repos: false })
+    expect(await f.broker.reapTasks()).toEqual({ released: 0, expired: 0, hung: 0, cleaned: 0, phantom: 0 })
+
+    f.clock.advance(10_000)
+    await f.after({ ...copy, status: "completed", result: { content: [] } })
+    const doneAt = f.clock.now()
+    expect(f.db.getTask(t1)?.heartbeat_at_ms).toBe(doneAt)
+    expect(f.db.getTask(t2)?.heartbeat_at_ms).toBe(doneAt)
+
+    // Partial ownership: worker-2 owned by a different session must expire normally.
+    const g = await activityFleet()
+    const own = g.broker.pick({ title: "own", box: "worker-1", caller_session: "ses_owner", grace_sec: 60 }).task!.id
+    const other = g.broker.pick({ title: "other", box: "worker-2", caller_session: "ses_other", grace_sec: 60 }).task!.id
+    const otherStart = g.db.getTask(other)!.heartbeat_at_ms
+
+    await g.before({
+      tool: "machine.copy",
+      id: "call_partial",
+      sessionID: "ses_owner",
+      codemode: true,
+      input: { from: "worker-1:/a.bin", to: "worker-2:/b.bin" },
+    })
+    g.clock.advance(120_000)
+    await g.broker.refresh({ repos: false })
+    expect((await g.broker.reapTasks()).expired).toBe(1)
+    expect(g.db.getTask(own)?.status).toBe("claimed")
+    expect(g.db.getTask(other)?.status).toBe("expired")
+    expect(g.db.getTask(other)?.heartbeat_at_ms).toBe(otherStart)
+
+    await g.after({
+      tool: "machine_copy",
+      info: { name: "copy", options: { namespace: "machine" } },
+      id: "call_partial",
+      sessionID: "ses_owner",
+      codemode: true,
+      input: { from: "worker-1:/a.bin", to: "worker-2:/b.bin" },
+      status: "completed",
+      result: { content: [] },
+    })
+    expect(g.db.getTask(other)?.status).toBe("expired")
+    expect(g.db.getTask(other)?.heartbeat_at_ms).toBe(otherStart)
+  })
+
+  test("failure refreshes grace without setting has_run_shell or clobbering shell exit code", async () => {
+    const f = await activityFleet()
+    const tNoShell = f.broker.pick({ title: "idle", box: "worker-1", caller_session: "ses_owner", grace_sec: 60 }).task!.id
+    const tOkShell = f.broker.pick({ title: "ok", box: "worker-2", caller_session: "ses_owner", grace_sec: 60 }).task!.id
+
+    f.broker.handleShellEvent("created", { id: "sh_ok", sessionID: "ses_owner", cwd: "worker-2:~/work" })
+    f.broker.handleShellEvent("exited", { id: "sh_ok", exitCode: 0 })
+
+    const copy = {
+      tool: "machine_copy",
+      info: { name: "copy", options: { namespace: "machine" } },
+      id: "call_fail",
+      sessionID: "ses_owner",
+      codemode: true,
+      input: { from: "worker-1:/a.bin", to: "worker-2:/b.bin" },
+    }
+    await f.before(copy)
+    // Jump past grace without an intermediate reap, then fail.
+    f.clock.advance(200_000)
+    await f.after({ ...copy, status: "error", error: { message: "disk full" } })
+    const failedAt = f.clock.now()
+
+    expect(f.db.getTask(tNoShell)?.heartbeat_at_ms).toBe(failedAt)
+    expect(f.db.getTask(tNoShell)?.lease_expires_at_ms).toBe(failedAt + 60_000)
+    expect(f.db.getTask(tNoShell)?.has_run_shell).toBe(0)
+    expect(f.db.getTask(tOkShell)?.heartbeat_at_ms).toBe(failedAt)
+    expect(f.db.getTask(tOkShell)?.last_exit_code).toBe(0)
+
+    f.clock.advance(59_000)
+    await f.broker.refresh({ repos: false })
+    expect(await f.broker.reapTasks()).toEqual({ released: 0, expired: 0, hung: 0, cleaned: 0, phantom: 0 })
+
+    f.clock.advance(2_000)
+    await f.broker.refresh({ repos: false })
+    const reaped = await f.broker.reapTasks()
+    expect(reaped.expired).toBe(1)
+    expect(reaped.released).toBe(1)
+    expect(f.db.getTask(tNoShell)?.status).toBe("expired")
+    expect(f.db.getTask(tOkShell)?.status).toBe("done")
+    expect(f.db.getTask(tOkShell)?.last_exit_code).toBe(0)
+  })
+
+  test("overlapping calls keep the lease held until the last call finishes", async () => {
+    const f = await activityFleet()
+    const t1 = f.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+
+    await f.broker.beginToolActivity!({ callId: "c1", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+    f.clock.advance(1_000)
+    await f.broker.beginToolActivity!({ callId: "c2", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+    f.clock.advance(1_000)
+    await f.broker.endToolActivity!({ callId: "c1", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+
+    f.clock.advance(120_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(0)
+    expect(f.db.getTask(t1)?.status).toBe("claimed")
+
+    f.clock.advance(5_000)
+    await f.broker.endToolActivity!({ callId: "c2", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+    const endAt = f.clock.now()
+    // Duplicate end is idempotent and does not bump the clock again.
+    f.clock.advance(20_000)
+    expect(await f.broker.endToolActivity!({ callId: "c2", sessionId: "ses_owner", boxKeys: ["worker-1"] })).toEqual([])
+    expect(f.db.getTask(t1)?.heartbeat_at_ms).toBe(endAt)
+
+    f.clock.advance(11_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(1)
+  })
+
+  test("enforces owner/descendant lineage, sibling leases, and ignores boxes.run and master", async () => {
+    const f = await activityFleet({
+      parents: {
+        ses_child: "ses_owner",
+        ses_grand: "ses_child",
+        ses_cycle_a: "ses_cycle_b",
+        ses_cycle_b: "ses_cycle_a",
+        ses_other: "ses_stranger",
+      },
+      parentError: new Set(["ses_err"]),
+    })
+    const excl = f.broker.pick({ title: "excl", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    const roOwn = f.broker.pick({
+      title: "ro-own",
+      box: "worker-1",
+      mode: "readonly",
+      caller_session: "ses_owner",
+      grace_sec: 30,
+    }).task!.id
+    const roOther = f.broker.pick({
+      title: "ro-other",
+      box: "worker-1",
+      mode: "readonly",
+      caller_session: "ses_other",
+      grace_sec: 30,
+    }).task!.id
+    const roAnon = f.broker.pick({ title: "ro-anon", box: "worker-1", mode: "readonly", grace_sec: 30 }).task!.id
+    const childOwned = f.broker.pick({
+      title: "child-owned",
+      box: "worker-2",
+      caller_session: "ses_child",
+      grace_sec: 30,
+    }).task!.id
+    const startAt = f.clock.now()
+
+    // Non-matching callers never touch ses_owner's leases; parent never touches child's lease.
+    f.clock.advance(5_000)
+    for (const bad of [undefined, "", "ses_cycle_a", "ses_err"]) {
+      expect(
+        await f.broker.beginToolActivity!({ callId: "bad_" + String(bad), sessionId: bad, boxKeys: ["worker-1"] }),
+      ).toEqual([])
+    }
+    expect(
+      await f.broker.beginToolActivity!({ callId: "parent_on_child", sessionId: "ses_owner", boxKeys: ["worker-2"] }),
+    ).toEqual([])
+    expect(
+      await f.broker.beginToolActivity!({ callId: "local_only", sessionId: "ses_owner", boxKeys: ["local", "missing"] }),
+    ).toEqual([])
+    expect(f.db.getTask(excl)?.heartbeat_at_ms).toBe(startAt)
+    expect(f.db.getTask(roAnon)?.heartbeat_at_ms).toBe(startAt)
+    expect(f.db.getTask(childOwned)?.heartbeat_at_ms).toBe(startAt)
+
+    // Grandchild holds both sibling leases of ses_owner and leaves roOther/roAnon untouched.
+    const matched = await f.broker.beginToolActivity!({
+      callId: "grand_1",
+      sessionId: "ses_grand",
+      boxKeys: ["worker-1"],
+    })
+    expect([...matched].sort()).toEqual([excl, roOwn].sort())
+
+    f.clock.advance(60_000)
+    await f.broker.refresh({ repos: false })
+    await f.broker.reapTasks()
+    expect(f.db.getTask(excl)?.status).toBe("claimed")
+    expect(f.db.getTask(roOwn)?.status).toBe("claimed")
+    expect(f.db.getTask(roOther)?.status).toBe("expired")
+    expect(f.db.getTask(roAnon)?.status).toBe("expired")
+    expect(f.db.getTask(childOwned)?.status).toBe("expired")
+
+    // boxes.run (bound shell) is never held by remote file tool activity.
+    const ran = await f.broker.run({ box: "worker-2", command: "sleep 1", caller_session: "ses_owner", wait_ms: 0 })
+    expect(ran.ok).toBe(true)
+    expect(
+      await f.broker.beginToolActivity!({ callId: "on_run", sessionId: "ses_owner", boxKeys: ["worker-2"] }),
+    ).toEqual([])
+    f.broker.handleShellEvent("exited", { id: ran.shell_id!, exitCode: 0 })
+    expect(f.db.getTask(ran.task_id!)?.status).toBe("done")
+  })
+
+  test("terminal safety: releasing one endpoint detaches it and never touches terminal or replacement leases", async () => {
+    const f = await activityFleet()
+    const t1 = f.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    const t2 = f.broker.pick({ title: "w2", box: "worker-2", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+
+    await f.broker.beginToolActivity!({
+      callId: "copy_1",
+      sessionId: "ses_owner",
+      boxKeys: ["worker-1", "worker-2"],
+    })
+
+    // Release worker-1 mid-copy and let the same session pick a replacement on worker-1.
+    f.clock.advance(5_000)
+    f.broker.release(t1, { status: "cancelled", error: "stopped early" })
+    await f.broker.cleanupTask!("worker-1", t1)
+    const t1Snapshot = f.db.getTask(t1)!
+    const replacement = f.broker.pick({ title: "w1-new", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 })
+      .task!
+    const replacementStart = replacement.heartbeat_at_ms
+    const cleanBefore = f.counts.clean
+
+    f.clock.advance(10_000)
+    const touched = await f.broker.endToolActivity!({
+      callId: "copy_1",
+      sessionId: "ses_owner",
+      boxKeys: ["worker-1", "worker-2"],
+    })
+    expect(touched).toEqual([t2])
+    expect(f.db.getTask(t1)).toEqual(t1Snapshot)
+    expect(f.db.getTask(replacement.id)?.heartbeat_at_ms).toBe(replacementStart)
+    expect(f.db.getTask(t2)?.heartbeat_at_ms).toBe(f.clock.now())
+    expect(f.counts.clean).toBe(cleanBefore)
+    expect(f.db.getBox("worker-1")?.needs_clean).toBe(0)
+
+    // Single-endpoint release also prevents late end from retargeting a replacement lease.
+    await f.broker.beginToolActivity!({ callId: "edit_1", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+    f.broker.release(replacement.id, { status: "done" })
+    await f.broker.cleanupTask!("worker-1", replacement.id)
+    const repSnapshot = f.db.getTask(replacement.id)!
+    const rep2 = f.broker.pick({ title: "w1-new-2", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!
+    f.clock.advance(5_000)
+    expect(
+      await f.broker.endToolActivity!({ callId: "edit_1", sessionId: "ses_owner", boxKeys: ["worker-1"] }),
+    ).toEqual([])
+    expect(f.db.getTask(replacement.id)).toEqual(repSnapshot)
+    expect(f.db.getTask(rep2.id)?.heartbeat_at_ms).toBe(rep2.heartbeat_at_ms)
+
+    // Direct DB expiry while a call is in flight is likewise never revived.
+    await f.broker.beginToolActivity!({ callId: "edit_2", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+    f.db.expireTask(rep2.id, f.clock.now(), "external expiry")
+    const expiredSnapshot = f.db.getTask(rep2.id)!
+    f.clock.advance(5_000)
+    expect(
+      await f.broker.endToolActivity!({ callId: "edit_2", sessionId: "ses_owner", boxKeys: ["worker-1"] }),
+    ).toEqual([])
+    expect(f.db.getTask(rep2.id)).toEqual(expiredSnapshot)
+
+    // Unseen callId (e.g. after plugin reload) refreshes a live matching lease; missing callId does not hold.
+    f.clock.advance(5_000)
+    expect(
+      await f.broker.endToolActivity!({ callId: "after_reload", sessionId: "ses_owner", boxKeys: ["worker-2"] }),
+    ).toEqual([t2])
+    expect(f.db.getTask(t2)?.heartbeat_at_ms).toBe(f.clock.now())
+
+    f.clock.advance(5_000)
+    expect(await f.broker.beginToolActivity!({ sessionId: "ses_owner", boxKeys: ["worker-2"] })).toEqual([t2])
+    f.clock.advance(31_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(1)
+    expect(f.db.getTask(t2)?.status).toBe("expired")
+  })
+
+  test("handles end, release, and reap races while descendant lineage is resolving", async () => {
+    // 1. End lands before lineage resolves: does not deadlock, refreshes at endedAtMs, never stays held.
+    let open1!: () => void
+    const f1 = await activityFleet({
+      parents: { ses_child: "ses_owner" },
+      parentGate: new Promise<void>((resolve) => (open1 = resolve)),
+    })
+    const t1 = f1.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    const begin1 = f1.broker.beginToolActivity!({ callId: "race_end", sessionId: "ses_child", boxKeys: ["worker-1"] })
+    f1.clock.advance(4_000)
+    await f1.broker.endToolActivity!({ callId: "race_end", sessionId: "ses_child", boxKeys: ["worker-1"] })
+    const endedAt = f1.clock.now()
+    f1.clock.advance(2_000)
+    open1()
+    await begin1
+    expect(f1.db.getTask(t1)?.heartbeat_at_ms).toBe(endedAt)
+    f1.clock.advance(29_000)
+    await f1.broker.refresh({ repos: false })
+    expect((await f1.broker.reapTasks()).expired).toBe(1)
+
+    // 2. Release lands before lineage resolves: terminal lease and replacement stay untouched.
+    let open2!: () => void
+    const f2 = await activityFleet({
+      parents: { ses_child: "ses_owner" },
+      parentGate: new Promise<void>((resolve) => (open2 = resolve)),
+    })
+    const t2 = f2.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    const begin2 = f2.broker.beginToolActivity!({ callId: "race_rel", sessionId: "ses_child", boxKeys: ["worker-1"] })
+    f2.clock.advance(1_000)
+    f2.broker.release(t2, { status: "done" })
+    await f2.broker.cleanupTask!("worker-1", t2)
+    const t2Snap = f2.db.getTask(t2)!
+    const rep = f2.broker.pick({ title: "rep", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!
+    f2.clock.advance(1_000)
+    open2()
+    expect(await begin2).toEqual([])
+    expect(
+      await f2.broker.endToolActivity!({ callId: "race_rel", sessionId: "ses_child", boxKeys: ["worker-1"] }),
+    ).toEqual([])
+    expect(f2.db.getTask(t2)).toEqual(t2Snap)
+    expect(f2.db.getTask(rep.id)?.heartbeat_at_ms).toBe(rep.heartbeat_at_ms)
+
+    // 3. reapTasks waits for a resolving descendant lookup instead of expiring the lease.
+    let open3!: () => void
+    const f3 = await activityFleet({
+      parents: { ses_child: "ses_owner" },
+      parentGate: new Promise<void>((resolve) => (open3 = resolve)),
+    })
+    const t3 = f3.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    f3.clock.advance(40_000)
+    await f3.broker.refresh({ repos: false })
+    const begin3 = f3.broker.beginToolActivity!({ callId: "race_reap", sessionId: "ses_child", boxKeys: ["worker-1"] })
+    const reap3 = f3.broker.reapTasks()
+    open3()
+    await begin3
+    expect((await reap3).expired).toBe(0)
+    expect(f3.db.getTask(t3)?.status).toBe("claimed")
+  })
+
+  test("reapTasks re-checks after async ALIVE probe so a new tool call or release wins", async () => {
+    let releaseProbe!: () => void
+    let probeStarted!: () => void
+    const started = new Promise<void>((resolve) => (probeStarted = resolve))
+    const f = await activityFleet({
+      aliveGate: new Promise<void>((resolve) => (releaseProbe = resolve)),
+      onAliveProbe: () => probeStarted(),
+    })
+    const t1 = f.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 10 }).task!.id
+    f.clock.advance(15_000)
+    await f.broker.refresh({ repos: false })
+
+    const reaping = f.broker.reapTasks()
+    await started
+    f.clock.advance(1_000)
+    await f.broker.beginToolActivity!({ callId: "mid_probe", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+    releaseProbe()
+    expect(await reaping).toEqual({ released: 0, expired: 0, hung: 0, cleaned: 0, phantom: 0 })
+    expect(f.db.getTask(t1)?.status).toBe("claimed")
+    expect(f.counts.clean).toBe(0)
+
+    // Explicit release during the ALIVE probe is not double-counted or double-cleaned.
+    let releaseProbe2!: () => void
+    let probeStarted2!: () => void
+    const started2 = new Promise<void>((resolve) => (probeStarted2 = resolve))
+    const g = await activityFleet({
+      aliveGate: new Promise<void>((resolve) => (releaseProbe2 = resolve)),
+      onAliveProbe: () => probeStarted2(),
+    })
+    const t2 = g.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 10 }).task!.id
+    g.clock.advance(15_000)
+    await g.broker.refresh({ repos: false })
+    const reaping2 = g.broker.reapTasks()
+    await started2
+    g.broker.release(t2, { status: "done" })
+    await g.broker.cleanupTask!("worker-1", t2)
+    const cleanAfterRelease = g.counts.clean
+    releaseProbe2()
+    expect((await reaping2).expired).toBe(0)
+    expect(g.db.getTask(t2)?.status).toBe("done")
+    expect(g.counts.clean).toBe(cleanAfterRelease)
+  })
+
+  test("clears interrupted calls without execute.after while preserving backgrounded Code Mode jobs", async () => {
+    const f = await activityFleet()
+    const t1 = f.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    const t2 = f.broker.pick({ title: "w2", box: "worker-2", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+
+    // Direct call interrupted (session.tool.failed, no execute.after) refreshes and stops holding.
+    await f.broker.beginToolActivity!({ callId: "direct_1", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+    f.clock.advance(50_000)
+    f.broker.handleToolEvent!("failed", { callId: "direct_1" })
+    expect(f.db.getTask(t1)?.heartbeat_at_ms).toBe(f.clock.now())
+    f.clock.advance(31_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(2)
+    expect(f.db.getTask(t1)?.status).toBe("expired")
+    expect(f.db.getTask(t2)?.status).toBe("expired")
+
+    // Re-pick both boxes to test nested + parallel + backgrounded Code Mode lifecycles.
+    const a = f.broker.pick({ title: "a", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    const b = f.broker.pick({ title: "b", box: "worker-2", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+
+    f.broker.beginExecuteCall!({ callId: "exec_bg", sessionId: "ses_owner", messageId: "msg_1" })
+    f.broker.beginExecuteCall!({ callId: "exec_fg", sessionId: "ses_owner", messageId: "msg_1" })
+    await f.broker.beginToolActivity!({
+      callId: "nested_bg",
+      sessionId: "ses_owner",
+      messageId: "msg_1",
+      boxKeys: ["worker-1"],
+      nested: true,
+    })
+    await f.broker.beginToolActivity!({
+      callId: "top_parallel",
+      sessionId: "ses_owner",
+      messageId: "msg_1",
+      boxKeys: ["worker-2"],
+      nested: false,
+    })
+
+    // exec_bg moves to background; exec_fg finishes. Neither nested_bg nor top_parallel is cleared.
+    f.broker.handleToolEvent!("success", { callId: "exec_bg", jobId: "cm_1" })
+    f.broker.handleToolEvent!("success", { callId: "exec_fg" })
+    f.clock.advance(60_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(0)
+
+    // Foreground turn interruption clears top_parallel (not backgrounded), keeps nested_bg (cm_1).
+    expect(f.broker.handleSessionEvent!("interrupted", "ses_owner")).toBe(0)
+    f.clock.advance(60_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(1)
+    expect(f.db.getTask(a)?.status).toBe("claimed")
+    expect(f.db.getTask(b)?.status).toBe("expired")
+
+    // Cancelling cm_1 clears nested_bg without execute.after and refreshes grace.
+    f.broker.handleJobEvent!({ jobId: "cm_1", status: "cancelled" })
+    const cancelledAt = f.clock.now()
+    expect(f.db.getTask(a)?.heartbeat_at_ms).toBe(cancelledAt)
+    f.clock.advance(31_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(1)
+    expect(f.db.getTask(a)?.status).toBe("expired")
+
+    // Top-level backgrounded call: out-of-order job cancel before tool.success settles immediately,
+    // and session.deleted clears an active backgrounded call.
+    const c = f.broker.pick({ title: "c", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    const d = f.broker.pick({ title: "d", box: "worker-2", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    await f.broker.beginToolActivity!({ callId: "top_ooo", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+    f.broker.handleJobEvent!({ jobId: "cm_ooo", status: "cancelled" })
+    f.broker.handleToolEvent!("success", { callId: "top_ooo", jobId: "cm_ooo" })
+
+    await f.broker.beginToolActivity!({ callId: "top_bg", sessionId: "ses_owner", boxKeys: ["worker-2"] })
+    f.broker.handleToolEvent!("success", { callId: "top_bg", jobId: "cm_live" })
+    f.broker.handleSessionEvent!("failed", "ses_owner")
+    f.clock.advance(60_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(1)
+    expect(f.db.getTask(c)?.status).toBe("expired")
+    expect(f.db.getTask(d)?.status).toBe("claimed")
+
+    f.broker.handleSessionEvent!("deleted", "ses_owner")
+    f.clock.advance(31_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(1)
+    expect(f.db.getTask(d)?.status).toBe("expired")
+
+    // Ending the sole execute on a message clears an unawaited nested call,
+    // without clearing a parallel top-level call (nested: false) on the same message.
+    const e = f.broker.pick({ title: "e", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    const h = f.broker.pick({ title: "h", box: "worker-2", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    f.broker.beginExecuteCall!({ callId: "exec_only", sessionId: "ses_owner", messageId: "msg_2" })
+    await f.broker.beginToolActivity!({
+      callId: "unawaited_nested",
+      sessionId: "ses_owner",
+      messageId: "msg_2",
+      boxKeys: ["worker-1"],
+      nested: true,
+    })
+    await f.broker.beginToolActivity!({
+      callId: "top_sibling",
+      sessionId: "ses_owner",
+      messageId: "msg_2",
+      boxKeys: ["worker-2"],
+      nested: false,
+    })
+    f.broker.handleToolEvent!("success", { callId: "exec_only" })
+    f.clock.advance(31_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(1)
+    expect(f.db.getTask(e)?.status).toBe("expired")
+    expect(f.db.getTask(h)?.status).toBe("claimed")
+  })
+
+  test("offline box stays held during an in-flight copy and expires with needs_clean after it fails", async () => {
+    const f = await activityFleet()
+    const t1 = f.broker.pick({ title: "w1", box: "worker-1", caller_session: "ses_owner", grace_sec: 30 }).task!.id
+    await f.broker.beginToolActivity!({ callId: "copy_off", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+
+    f.online.delete("worker-1")
+    f.clock.advance(120_000)
+    await f.broker.refresh({ repos: false })
+    expect((await f.broker.reapTasks()).expired).toBe(0)
+    expect(f.db.getTask(t1)?.status).toBe("claimed")
+
+    await f.broker.endToolActivity!({ callId: "copy_off", sessionId: "ses_owner", boxKeys: ["worker-1"] })
+    f.clock.advance(31_000)
+    expect((await f.broker.reapTasks()).expired).toBe(1)
+    expect(f.db.getTask(t1)?.status).toBe("expired")
+    expect(f.db.getBox("worker-1")?.needs_clean).toBe(1)
   })
 })
