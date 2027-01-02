@@ -1559,34 +1559,14 @@ export class FleetDb {
     ).map((row) => ({ ...toCheckoutRow(row), box_key: row.box_key, box_name: row.box_name }))
   }
 
-  /**
-   * Newest-first samples for every box, at most `limit` per box, read in one
-   * windowed query. Callers slice and reverse what they need, so ranking and
-   * the snapshot do not issue a query per box.
-   */
-  private samplesByBox(limit: number): Map<number, LoadSample[]> {
-    const bounded = Math.max(1, Math.floor(limit))
-    const rows = this.sqlAll<LoadSample>(
-      `SELECT box_id, at_ms, load1, load5, load15, cpu_pct,
-              mem_used, mem_avail, mem_total, pressure, psi_some, psi_full,
-              disk_free, disk_total, ext_claims
-         FROM (
-           SELECT *, ROW_NUMBER() OVER (PARTITION BY box_id ORDER BY at_ms DESC) AS rn
-             FROM _fleet_load_15s
-         )
-        WHERE rn <= ?
-        ORDER BY box_id ASC, at_ms DESC`,
-      bounded,
-    )
-    const byBox = new Map<number, LoadSample[]>()
-    for (const row of rows) {
-      const list = byBox.get(row.box_id)
-      if (list === undefined) byBox.set(row.box_id, [row])
-      else list.push(row)
-    }
-    return byBox
+  /** A change notification needs no history, checkout details or session titles. */
+  changeCounts(): { boxes: number; active_tasks: number } {
+    return this.sqlGet<{ boxes: number; active_tasks: number }>(
+      `SELECT (SELECT count(*) FROM _fleet_box WHERE state <> 'retired') AS boxes,
+              (SELECT count(*) FROM _fleet_task t JOIN _fleet_box b ON b.id = t.box_id
+                WHERE b.state <> 'retired' AND t.status IN ('claimed','running')) AS active_tasks`,
+    )!
   }
-
   /** Every box's checkouts in one pass, each list ordered by path. */
   private checkoutsByBox(): Map<number, CheckoutRow[]> {
     const rows = this.sqlAll<CheckoutRow>("SELECT * FROM _fleet_checkout ORDER BY box_id ASC, path ASC")
@@ -1634,12 +1614,11 @@ export class FleetDb {
   }
 
   listCandidates(): BoxCandidate[] {
-    const latest = this.samplesByBox(1)
     const checkouts = this.checkoutsByBox()
     const activeTasks = this.activeTasksByBox()
     return this.listBoxes().map((box) => ({
       box,
-      latest: latest.get(box.id)?.[0] ?? null,
+      latest: this.getLatestSample(box.id),
       checkouts: checkouts.get(box.id) ?? [],
       activeTasks: activeTasks.get(box.id) ?? [],
     }))
@@ -2366,27 +2345,30 @@ export class FleetDb {
 
   // ---------------------------------------------------------------- snapshot
 
-  getSnapshot(meta: {
+  getSnapshot(meta: Parameters<FleetDb["snapshotWithCandidates"]>[0]): FleetSnapshot {
+    return this.snapshotWithCandidates(meta).snapshot
+  }
+
+  snapshotWithCandidates(meta: {
     serverHostname: string
     polling: boolean
     lastPollAtMs: number | null
     intervalMs?: number
     historyLimit?: number
     nowMs?: number
-  }): FleetSnapshot {
+  }): { snapshot: FleetSnapshot; candidates: BoxCandidate[] } {
     const nowMs = meta.nowMs ?? Date.now()
     const historyLimit = meta.historyLimit ?? SNAPSHOT_HISTORY_LIMIT
 
-    // One query per kind, then group per box in memory: a fleet snapshot must
-    // not issue three queries for every box it lists.
-    const recent = this.samplesByBox(Math.max(1, historyLimit))
+    // A reverse primary-key seek per worker bounds reads even before retention catches up.
+    const candidates: BoxCandidate[] = []
     const checkouts = this.checkoutsByBox()
     const activeTasks = this.activeTasksByBox()
 
     const boxes: SnapshotBox[] = this.listBoxes().map((box) => {
-      const samples = recent.get(box.id) ?? []
-      const latest = samples[0] ?? null
-      const history = historyLimit > 0 ? samples.slice(0, historyLimit).reverse() : []
+      const history = historyLimit > 0 ? this.getHistory(box.id, historyLimit) : []
+      const latest = history.at(-1) ?? this.getLatestSample(box.id)
+      candidates.push({ box, latest, checkouts: checkouts.get(box.id) ?? [], activeTasks: activeTasks.get(box.id) ?? [] })
       return {
         id: box.id,
         key: box.key,
@@ -2422,7 +2404,7 @@ export class FleetDb {
       }
     })
 
-    return {
+    const snapshot = {
       generated_at_ms: nowMs,
       server_hostname: meta.serverHostname,
       db_path: this.path,
@@ -2431,5 +2413,6 @@ export class FleetDb {
       interval_ms: meta.intervalMs ?? TIER_A_INTERVAL_MS,
       boxes,
     }
+    return { snapshot, candidates }
   }
 }

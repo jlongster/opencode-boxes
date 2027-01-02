@@ -1546,3 +1546,19 @@ describe("durable wait queue", () => {
   })
 })
 
+
+test("snapshots read each history tail once and change counts skip telemetry", () => {
+  const db = openDb()
+  const box = db.registerBox({ key: "worker", name: "worker", transport: "ssh" })
+  for (let i = 0; i < 300; i++) db.insertLoadSample(sample(box.id, BASE + i))
+  db.claimTask({ boxId: box.id, title: "active" })
+  const meta = { serverHostname: "host", polling: false, lastPollAtMs: null, nowMs: BASE + 300 }
+  const { snapshot, candidates } = db.snapshotWithCandidates({ ...meta, historyLimit: 2 })
+  expect(snapshot.boxes[0]!.history.map((s) => s.at_ms)).toEqual([BASE + 298, BASE + 299])
+  expect(candidates[0]!.latest).toBe(snapshot.boxes[0]!.latest)
+  expect(db.getSnapshot({ ...meta, historyLimit: 0 }).boxes[0]!.latest?.at_ms).toBe(BASE + 299)
+  const unexpected = (): never => { throw new Error("unexpected history read") }
+  db.getHistory = unexpected
+  db.getLatestSample = unexpected
+  expect(db.changeCounts()).toEqual({ boxes: 1, active_tasks: 1 })
+})

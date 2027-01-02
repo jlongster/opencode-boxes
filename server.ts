@@ -689,13 +689,9 @@ export default {
       const events = rpc?.events
       if (!events || typeof events.emit !== "function") return
       try {
-        const snapshot = broker.getSnapshot(0, 0)
-        let active = 0
-        for (const box of snapshot.boxes) active += box.active_tasks.length
         const emitted: any = events.emit("changed", {
           at_ms: Date.now(),
-          boxes: snapshot.boxes.length,
-          active_tasks: active,
+          ...broker.changeCounts(),
         })
         if (emitted && typeof emitted.catch === "function") emitted.catch(() => {})
       } catch {

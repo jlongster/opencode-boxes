@@ -255,6 +255,7 @@ export interface FleetBroker {
   isPolling?(): boolean
   start(): void
   stop(): void
+  changeCounts(): ReturnType<FleetDb['changeCounts']>
   onChange(listener: () => void): () => void
   refresh(opts?: { boxKey?: string; repos?: boolean; targetPath?: string }): Promise<{ probed: number; errors: number }>
   refreshRepos(boxKey: string, targetPath?: string): Promise<number>
@@ -719,7 +720,13 @@ export function createBroker(
   let draining = false
   let drainRequested = false
 
+  let counts: ReturnType<FleetDb['changeCounts']> | undefined
+  function changeCounts() {
+    return counts ??= db.changeCounts()
+  }
+
   function emit(): void {
+    counts = undefined
     for (const listener of [...listeners]) {
       try {
         listener()
@@ -927,7 +934,7 @@ export function createBroker(
         pollStallReason = "no completed poll since start"
       }
     }
-    const base = db.getSnapshot({
+    const { snapshot: base, candidates } = db.snapshotWithCandidates({
       serverHostname,
       polling: livePolling,
       lastPollAtMs: effectiveLastPoll,
@@ -955,7 +962,7 @@ export function createBroker(
       }
     })
     const waitQueue = listWaitQueue()
-    const freeBySize = countFreeWorkersBySize(db.listCandidates(), {}, atMs)
+    const freeBySize = countFreeWorkersBySize(candidates, {}, atMs)
     const stats = db.getSizingStats({
       nowMs: atMs,
       windowMs: statsWindowMs,
@@ -4084,6 +4091,7 @@ export function createBroker(
     isPolling: () => poll && started && !stopped && timers.length > 0,
     start,
     stop,
+    changeCounts,
     onChange,
     refresh,
     refreshRepos,
