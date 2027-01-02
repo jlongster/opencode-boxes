@@ -17,7 +17,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { homedir, hostname } from "node:os"
 import path from "node:path"
 
-import { FleetDb } from "./db.ts"
+import { DEFAULT_PRUNE_BATCH_SIZE, FleetDb } from "./db.ts"
 import {
   buildWorktreeListScript,
   buildWorktreeRemoveScript,
@@ -108,6 +108,27 @@ const GC_INTERVAL_MS = 60 * 60 * 1000
 const GC_PRESSURE_COOLDOWN_MS = 10 * 60 * 1000
 const GC_LOW_DISK_BYTES = 10 * 1024 * 1024 * 1024
 const GC_CACHE_EVICT_BYTES = 8 * 1024 * 1024 * 1024
+/** `_fleet_meta` keys tracking last successful hourly maintenance and active leases. */
+const LAST_PRUNE_META_KEY = "last_prune_at_ms"
+const LAST_GC_META_KEY = "last_gc_at_ms"
+const PRUNE_LEASE_META_KEY = "prune_lease"
+const GC_LEASE_META_KEY = "gc_lease"
+/** Short delay before overdue startup catch-up so boot stays non-blocking and sub-second churn is quiet. */
+const PRUNE_STARTUP_DELAY_MS = 2_000
+const GC_STARTUP_DELAY_MS = 5_000
+/** Upper bound auto GC waits for the initial startup refresh before inspecting current DB state. */
+const GC_STARTUP_REFRESH_WAIT_MS = 30_000
+/** Macrotask pause between bounded prune batches so RPC/I/O stays responsive on huge backlogs. */
+const PRUNE_BATCH_YIELD_MS = 10
+/** Maximum batches per single prune pass before releasing the lease and pausing briefly. */
+const PRUNE_MAX_BATCHES_PER_PASS = 25
+/** Pause between bounded prune passes while a backlog still has expired rows remaining. */
+const PRUNE_CONTINUE_DELAY_MS = 1_000
+/** Lease TTLs preventing concurrent maintenance across broker generations or processes. */
+const PRUNE_LEASE_TTL_MS = 60_000
+const GC_LEASE_TTL_MS = 5 * 60_000
+/** Retry delay after a failed maintenance pass or when all GC-eligible boxes are offline. */
+const MAINTENANCE_RETRY_DELAY_MS = 5 * 60_000
 /** Free workers kept for short work when no option or env overrides it. */
 const DEFAULT_RESERVED_FREE_BOXES = 1
 /** Default fair-queue wait when `queue: true` carries no explicit wait (5 minutes). */
@@ -641,6 +662,52 @@ function stoppedResult(retryUntilMs?: number | null): PickResult {
   }
 }
 
+/** Optional timing/budget overrides for background prune and automatic GC (primarily for tests). */
+export interface MaintenanceOptions {
+  readonly pruneIntervalMs?: number
+  readonly gcIntervalMs?: number
+  readonly pruneStartupDelayMs?: number
+  readonly gcStartupDelayMs?: number
+  readonly gcStartupRefreshWaitMs?: number
+  readonly pruneBatchSize?: number
+  readonly pruneBatchYieldMs?: number
+  readonly pruneMaxBatchesPerPass?: number
+  readonly pruneContinueDelayMs?: number
+  readonly pruneLeaseTtlMs?: number
+  readonly gcLeaseTtlMs?: number
+  readonly retryDelayMs?: number
+}
+
+function resolveNonNegMs(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return fallback
+  return Math.floor(value)
+}
+
+function resolvePosInt(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) return fallback
+  return Math.floor(value)
+}
+
+function clampTimerDelay(ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0) return 0
+  return Math.min(MAX_TIMER_DELAY_MS, Math.floor(ms))
+}
+
+function remainingIntervalMs(lastSuccessMs: number | null, nowMs: number, intervalMs: number): number {
+  if (lastSuccessMs === null) return 0
+  const elapsed = nowMs - lastSuccessMs
+  if (elapsed >= intervalMs) return 0
+  // A large backward clock jump must not starve maintenance indefinitely.
+  if (elapsed < -intervalMs) return 0
+  return Math.min(intervalMs, intervalMs - elapsed)
+}
+
+function leaseRetryDelayMs(expiresAtMs: number, nowMs: number, maxDelayMs: number): number {
+  const wait = expiresAtMs - nowMs + 50
+  if (!Number.isFinite(wait) || wait <= 0) return Math.min(maxDelayMs, 100)
+  return Math.min(maxDelayMs, Math.max(50, wait))
+}
+
 export function createBroker(
   opts: PluginOptions & {
     db?: FleetDb
@@ -649,6 +716,8 @@ export function createBroker(
     sleep?: (ms: number) => Promise<void>
     /** Optional deterministic id generator for model-based testing (defaults to randomBytes). */
     nextId?: (prefix: "tsk" | "wait") => string
+    /** Optional overrides for background retention pruning and automatic GC scheduling. */
+    maintenance?: MaintenanceOptions
   } = {},
 ): FleetBroker {
   const now = opts.now ?? (() => Date.now())
@@ -686,10 +755,36 @@ export function createBroker(
   const inFlightAAbort = new Map<string, AbortController>()
   /** A checkout scan already running for this box; callers await the same promise. */
   const inFlightB = new Map<string, Promise<number>>()
+  const pruneIntervalMs = resolvePosInt(opts.maintenance?.pruneIntervalMs, PRUNE_INTERVAL_MS)
+  const gcIntervalMs = resolvePosInt(opts.maintenance?.gcIntervalMs, GC_INTERVAL_MS)
+  const pruneStartupDelayMs = resolveNonNegMs(opts.maintenance?.pruneStartupDelayMs, PRUNE_STARTUP_DELAY_MS)
+  const gcStartupDelayMs = resolveNonNegMs(opts.maintenance?.gcStartupDelayMs, GC_STARTUP_DELAY_MS)
+  const gcStartupRefreshWaitMs = resolveNonNegMs(opts.maintenance?.gcStartupRefreshWaitMs, GC_STARTUP_REFRESH_WAIT_MS)
+  const pruneBatchSize = resolvePosInt(opts.maintenance?.pruneBatchSize, DEFAULT_PRUNE_BATCH_SIZE)
+  const pruneBatchYieldMs = resolveNonNegMs(opts.maintenance?.pruneBatchYieldMs, PRUNE_BATCH_YIELD_MS)
+  const pruneMaxBatchesPerPass = resolvePosInt(opts.maintenance?.pruneMaxBatchesPerPass, PRUNE_MAX_BATCHES_PER_PASS)
+  const pruneContinueDelayMs = resolveNonNegMs(opts.maintenance?.pruneContinueDelayMs, PRUNE_CONTINUE_DELAY_MS)
+  const pruneLeaseTtlMs = resolvePosInt(opts.maintenance?.pruneLeaseTtlMs, PRUNE_LEASE_TTL_MS)
+  const gcLeaseTtlMs = resolvePosInt(opts.maintenance?.gcLeaseTtlMs, GC_LEASE_TTL_MS)
+  const maintenanceRetryDelayMs = resolvePosInt(opts.maintenance?.retryDelayMs, MAINTENANCE_RETRY_DELAY_MS)
+
   /** Worktree paths currently being deleted on each box (keyed by box.id). */
   const gcInFlight = new Map<number, Set<string>>()
+  /** Per-box queue serializing non-dry GC runs (auto, manual, and low-disk pressure). */
+  const gcBoxLocks = new Map<number, Promise<void>>()
   /** Last low-disk pressure GC run per box (keyed by box.id). */
   const lastPressureGcMs = new Map<number, number>()
+  /** Background retention prune and automatic GC scheduler state. */
+  let maintenanceEpoch = 0
+  let maintenanceSeq = 0
+  let pruneTimer: ReturnType<typeof setTimeout> | null = null
+  let gcTimer: ReturnType<typeof setTimeout> | null = null
+  let cancelPruneYield: (() => void) | null = null
+  let cancelGcRefreshWait: (() => void) | null = null
+  let startupRefresh: Promise<void> | null = null
+  let pruneInFlight = false
+  let autoGcInFlight = false
+  let activePruneLeaseOwner: string | null = null
   /** A smart reaper pass is already running; a 5s tick must not overlap it. */
   let reapInFlight = false
   /** In-flight lease-end cleanups, keyed `boxKey:taskId`, so overlapping paths run the kill script once. */
@@ -1424,7 +1519,46 @@ export function createBroker(
   /* Managed worktree GC                                                    */
   /* ---------------------------------------------------------------------- */
 
-  async function cleanBox(box: BoxRow, request: CleanRequest, dryRun: boolean): Promise<CleanBoxResult> {
+  function runSerializedBoxClean<T>(boxId: number, fn: () => Promise<T>): Promise<T> {
+    const prev = gcBoxLocks.get(boxId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.then(
+      () => gate,
+      () => gate,
+    )
+    gcBoxLocks.set(boxId, tail)
+    return prev.then(fn, fn).finally(() => {
+      release()
+      if (gcBoxLocks.get(boxId) === tail) gcBoxLocks.delete(boxId)
+    })
+  }
+
+  /**
+   * With no leases, a Linux worker should be holding nothing at all. Sweep
+   * stray task slices, labeled containers and proxy sockets best-effort.
+   * Fleet-wide/automatic callers respect `isGcEnabled(box)` just like `cleanBox`.
+   */
+  async function sweepIdleLinuxBox(box: BoxRow, explicitlyNamed: boolean): Promise<void> {
+    if (isMasterBox(box)) return
+    if (!explicitlyNamed && !isGcEnabled(box)) return
+    if ((box.os ?? "").toLowerCase() !== "linux") return
+    if (db.getActiveTaskIds(box.id).size > 0) return
+    try {
+      await transport.runOnBox(box, buildIdleBoxSweepScript(), { timeoutMs: 15_000 })
+    } catch {
+      // A best-effort sweep must never fail the clean pass.
+    }
+  }
+
+  async function cleanBox(
+    box: BoxRow,
+    request: CleanRequest,
+    dryRun: boolean,
+    shouldAbort?: () => boolean,
+  ): Promise<CleanBoxResult> {
     const explicitlyNamed = request.box !== undefined && request.box === box.key
     const master = isMasterBox(box)
     if (master || (!explicitlyNamed && !isGcEnabled(box))) {
@@ -1443,6 +1577,19 @@ export function createBroker(
 
     const root = box.scan_roots[0] ?? "~/projects"
     const scanOutput = await transport.runOnBox(box, buildWorktreeListScript(root), { timeoutMs: 30_000 })
+    if (shouldAbort?.()) {
+      return {
+        box_key: box.key,
+        skipped_box: "aborted",
+        dry_run: dryRun,
+        removed: 0,
+        caches_evicted: false,
+        bytes_reclaimed: null,
+        disk_free_before: null,
+        disk_free_after: null,
+        items: [],
+      }
+    }
     const scanned = parseWorktreeList(scanOutput)
     const diskFreeBytes = scanned.diskFreeBytes
 
@@ -1553,7 +1700,7 @@ export function createBroker(
 
       // Only clear needs_clean after sweeping any expired task slices, proxies
       // and unlabelled containers — worktree GC alone does not kill processes.
-      if (box.needs_clean === 1) {
+      if (box.needs_clean === 1 && !shouldAbort?.()) {
         await cleanExpiredBox(box)
       }
 
@@ -1587,7 +1734,10 @@ export function createBroker(
     const boxes: CleanBoxResult[] = []
     for (const box of targets) {
       try {
-        boxes.push(await cleanBox(box, request, dryRun))
+        const result = dryRun
+          ? await cleanBox(box, request, true)
+          : await runSerializedBoxClean(box.id, () => cleanBox(box, request, false))
+        boxes.push(result)
       } catch (error) {
         boxes.push({
           box_key: box.key,
@@ -1603,18 +1753,10 @@ export function createBroker(
       }
     }
 
-    // With no leases, a Linux worker should be holding nothing at all. Sweep
-    // stray task slices, labeled containers and proxy sockets best-effort.
     if (!dryRun) {
       for (const box of targets) {
-        if (isMasterBox(box)) continue
-        if ((box.os ?? "").toLowerCase() !== "linux") continue
-        if (db.getActiveTaskIds(box.id).size > 0) continue
-        try {
-          await transport.runOnBox(box, buildIdleBoxSweepScript(), { timeoutMs: 15_000 })
-        } catch {
-          // A best-effort sweep must never fail the clean pass.
-        }
+        const explicitlyNamed = request.box !== undefined && request.box === box.key
+        await runSerializedBoxClean(box.id, () => sweepIdleLinuxBox(box, explicitlyNamed))
       }
     }
 
@@ -4002,6 +4144,378 @@ export function createBroker(
   }
 
   /* ---------------------------------------------------------------------- */
+  /* Durable maintenance scheduling (prune & automatic GC)                  */
+  /* ---------------------------------------------------------------------- */
+
+  function isMaintenanceActive(epoch: number): boolean {
+    return poll && started && !stopped && maintenanceEpoch === epoch
+  }
+
+  function readMetaTimestamp(key: string): number | null {
+    try {
+      const raw = db.getMeta(key)
+      if (raw === null || raw.trim().length === 0) return null
+      const parsed = Number(raw)
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : null
+    } catch {
+      return null
+    }
+  }
+
+  function schedulePruneIn(delayMs: number, epoch: number): void {
+    if (!isMaintenanceActive(epoch)) return
+    if (pruneTimer !== null) clearTimeout(pruneTimer)
+    pruneTimer = setTimeout(() => {
+      pruneTimer = null
+      void runPrunePass(epoch)
+    }, clampTimerDelay(delayMs))
+    ;(pruneTimer as { unref?: () => void }).unref?.()
+  }
+
+  function schedulePruneFromDb(epoch: number): void {
+    const remaining = remainingIntervalMs(readMetaTimestamp(LAST_PRUNE_META_KEY), now(), pruneIntervalMs)
+    schedulePruneIn(Math.max(pruneStartupDelayMs, remaining), epoch)
+  }
+
+  function scheduleAutoGcIn(delayMs: number, epoch: number): void {
+    if (!isMaintenanceActive(epoch)) return
+    if (gcTimer !== null) clearTimeout(gcTimer)
+    gcTimer = setTimeout(() => {
+      gcTimer = null
+      void runAutoGcPass(epoch)
+    }, clampTimerDelay(delayMs))
+    ;(gcTimer as { unref?: () => void }).unref?.()
+  }
+
+  function scheduleAutoGcFromDb(epoch: number): void {
+    const remaining = remainingIntervalMs(readMetaTimestamp(LAST_GC_META_KEY), now(), gcIntervalMs)
+    scheduleAutoGcIn(Math.max(gcStartupDelayMs, remaining), epoch)
+  }
+
+  function yieldPrune(ms: number, epoch: number): Promise<boolean> {
+    if (!isMaintenanceActive(epoch)) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (cancelPruneYield === cancel) cancelPruneYield = null
+        resolve(ok)
+      }
+      const cancel = () => finish(false)
+      cancelPruneYield = cancel
+      timer = setTimeout(() => finish(isMaintenanceActive(epoch)), clampTimerDelay(ms))
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+  }
+
+  function waitForStartupRefresh(epoch: number): Promise<boolean> {
+    const pending = startupRefresh
+    if (!pending) return Promise.resolve(isMaintenanceActive(epoch))
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (cancelGcRefreshWait === cancel) cancelGcRefreshWait = null
+        resolve(ok)
+      }
+      const cancel = () => finish(false)
+      cancelGcRefreshWait = cancel
+      timer = setTimeout(() => finish(isMaintenanceActive(epoch)), clampTimerDelay(gcStartupRefreshWaitMs))
+      ;(timer as { unref?: () => void }).unref?.()
+      void pending.then(
+        () => finish(isMaintenanceActive(epoch)),
+        () => finish(isMaintenanceActive(epoch)),
+      )
+    })
+  }
+
+  /**
+   * Run one bounded, yielding telemetry prune pass if `last_prune_at_ms` is
+   * due. `last_prune_at_ms` is only written once `hasMore` is `false`, so a
+   * reload or pass-budget cap resumes draining the remaining backlog cleanly.
+   */
+  async function runPrunePass(epoch: number): Promise<void> {
+    if (!isMaintenanceActive(epoch) || pruneInFlight) return
+    pruneInFlight = true
+    const owner = `${brokerId}:prune:${++maintenanceSeq}`
+    let acquired = false
+    let nextDelayMs = pruneIntervalMs
+    try {
+      const startMs = now()
+      const remaining = remainingIntervalMs(readMetaTimestamp(LAST_PRUNE_META_KEY), startMs, pruneIntervalMs)
+      if (remaining > 0) {
+        nextDelayMs = Math.max(10, remaining)
+        return
+      }
+      const lease = db.tryAcquireMaintenanceLease(PRUNE_LEASE_META_KEY, owner, startMs, pruneLeaseTtlMs)
+      if (!lease.acquired) {
+        nextDelayMs = leaseRetryDelayMs(lease.expiresAtMs, startMs, maintenanceRetryDelayMs)
+        return
+      }
+      acquired = true
+      activePruneLeaseOwner = owner
+      let leaseExpiresAtMs = lease.expiresAtMs
+
+      // Re-check under the lease so two brokers waking together do not duplicate work.
+      const cutoffNowMs = now()
+      const recheck = remainingIntervalMs(readMetaTimestamp(LAST_PRUNE_META_KEY), cutoffNowMs, pruneIntervalMs)
+      if (recheck > 0) {
+        nextDelayMs = Math.max(10, recheck)
+        return
+      }
+
+      let hasMore = false
+      let stalled = false
+      for (let batch = 0; batch < pruneMaxBatchesPerPass; batch++) {
+        if (!isMaintenanceActive(epoch)) return
+        if (batch > 0) {
+          const ok = await yieldPrune(pruneBatchYieldMs, epoch)
+          if (!ok || !isMaintenanceActive(epoch)) return
+          const atMs = now()
+          if (atMs >= leaseExpiresAtMs - pruneLeaseTtlMs / 2) {
+            const renewed = db.tryAcquireMaintenanceLease(PRUNE_LEASE_META_KEY, owner, atMs, pruneLeaseTtlMs)
+            if (!renewed.acquired) {
+              acquired = false
+              if (activePruneLeaseOwner === owner) activePruneLeaseOwner = null
+              nextDelayMs = leaseRetryDelayMs(renewed.expiresAtMs, atMs, maintenanceRetryDelayMs)
+              return
+            }
+            leaseExpiresAtMs = renewed.expiresAtMs
+          }
+        }
+        const result = db.pruneTelemetryBatch(cutoffNowMs, pruneBatchSize)
+        hasMore = result.hasMore
+        if (!hasMore) break
+        if (result.rawDeleted === 0 && result.tasksDeleted === 0 && result.queueWaitsDeleted === 0) {
+          stalled = true
+          break
+        }
+      }
+
+      if (!isMaintenanceActive(epoch)) return
+      if (hasMore) {
+        nextDelayMs = stalled ? maintenanceRetryDelayMs : pruneContinueDelayMs
+        return
+      }
+
+      const completedAtMs = now()
+      const completed = db.completeMaintenanceLease(PRUNE_LEASE_META_KEY, owner, LAST_PRUNE_META_KEY, completedAtMs)
+      acquired = false
+      if (activePruneLeaseOwner === owner) activePruneLeaseOwner = null
+      if (completed) {
+        nextDelayMs = pruneIntervalMs
+      } else {
+        const rem = remainingIntervalMs(readMetaTimestamp(LAST_PRUNE_META_KEY), now(), pruneIntervalMs)
+        nextDelayMs = rem > 0 ? Math.max(10, rem) : maintenanceRetryDelayMs
+      }
+    } catch {
+      // Pruning is best effort; leave last_prune_at_ms untouched and retry later.
+      nextDelayMs = maintenanceRetryDelayMs
+    } finally {
+      if (acquired && activePruneLeaseOwner === owner) {
+        activePruneLeaseOwner = null
+        try {
+          db.releaseMaintenanceLease(PRUNE_LEASE_META_KEY, owner)
+        } catch {
+          // Database may already be closed; the lease TTL will expire it.
+        }
+      }
+      pruneInFlight = false
+      if (isMaintenanceActive(epoch)) {
+        schedulePruneIn(nextDelayMs, epoch)
+      } else if (poll && started && !stopped && pruneTimer === null) {
+        schedulePruneFromDb(maintenanceEpoch)
+      }
+    }
+  }
+
+  /**
+   * Run one automatic worktree GC pass if `last_gc_at_ms` is due. Respects
+   * every existing opt-out and safety gate (master, `isGcEnabled`, disabled /
+   * retired, offline, and `planBoxClean`), runs one box at a time, and records
+   * `last_gc_at_ms` only when the pass completes without box errors.
+   */
+  async function runAutoGcPass(epoch: number): Promise<void> {
+    if (!isMaintenanceActive(epoch) || autoGcInFlight) return
+    autoGcInFlight = true
+    const owner = `${brokerId}:gc:${++maintenanceSeq}`
+    let acquired = false
+    let nextDelayMs = gcIntervalMs
+    try {
+      const ready = await waitForStartupRefresh(epoch)
+      if (!ready || !isMaintenanceActive(epoch)) return
+
+      const startMs = now()
+      const remaining = remainingIntervalMs(readMetaTimestamp(LAST_GC_META_KEY), startMs, gcIntervalMs)
+      if (remaining > 0) {
+        nextDelayMs = Math.max(10, remaining)
+        return
+      }
+      const lease = db.tryAcquireMaintenanceLease(GC_LEASE_META_KEY, owner, startMs, gcLeaseTtlMs)
+      if (!lease.acquired) {
+        nextDelayMs = leaseRetryDelayMs(lease.expiresAtMs, startMs, maintenanceRetryDelayMs)
+        return
+      }
+      acquired = true
+
+      const recheck = remainingIntervalMs(readMetaTimestamp(LAST_GC_META_KEY), now(), gcIntervalMs)
+      if (recheck > 0) {
+        nextDelayMs = Math.max(10, recheck)
+        return
+      }
+
+      const eligible = db
+        .listBoxes()
+        .filter((box) => !isMasterBox(box) && isGcEnabled(box) && box.state !== "disabled" && box.state !== "retired")
+
+      let attempted = 0
+      let errors = 0
+      let skippedOffline = 0
+      const shouldAbort = () => !isMaintenanceActive(epoch)
+
+      for (const candidate of eligible) {
+        if (!isMaintenanceActive(epoch)) return
+        const atMs = now()
+        const renewed = db.tryAcquireMaintenanceLease(GC_LEASE_META_KEY, owner, atMs, gcLeaseTtlMs)
+        if (!renewed.acquired) {
+          acquired = false
+          nextDelayMs = leaseRetryDelayMs(renewed.expiresAtMs, atMs, maintenanceRetryDelayMs)
+          return
+        }
+
+        const fresh = db.getBox(candidate.key)
+        if (!fresh || isMasterBox(fresh) || !isGcEnabled(fresh)) continue
+        if (fresh.state === "disabled" || fresh.state === "retired") continue
+        if (!isOnline(fresh, atMs)) {
+          skippedOffline += 1
+          continue
+        }
+
+        let lostLeaseExpiresAtMs: number | null = null
+        const outcome = await runSerializedBoxClean(fresh.id, async () => {
+          if (!isMaintenanceActive(epoch)) return "aborted" as const
+          const lockAtMs = now()
+          const stillOwned = db.tryAcquireMaintenanceLease(GC_LEASE_META_KEY, owner, lockAtMs, gcLeaseTtlMs)
+          if (!stillOwned.acquired) {
+            lostLeaseExpiresAtMs = stillOwned.expiresAtMs
+            return "lost_lease" as const
+          }
+          const current = db.getBox(candidate.key)
+          if (!current || isMasterBox(current) || !isGcEnabled(current)) return "skipped" as const
+          if (current.state === "disabled" || current.state === "retired") return "skipped" as const
+          if (!isOnline(current, lockAtMs)) return "offline" as const
+          try {
+            const result = await cleanBox(current, { dry_run: false }, false, shouldAbort)
+            if (!isMaintenanceActive(epoch)) return "aborted" as const
+            if (!result.skipped_box) {
+              await sweepIdleLinuxBox(current, false)
+            }
+            return result.error ? ("error" as const) : ("ok" as const)
+          } catch {
+            return "error" as const
+          }
+        })
+
+        if (outcome === "lost_lease") {
+          acquired = false
+          nextDelayMs = leaseRetryDelayMs(lostLeaseExpiresAtMs ?? now(), now(), maintenanceRetryDelayMs)
+          return
+        }
+        if (outcome === "aborted" || !isMaintenanceActive(epoch)) return
+        if (outcome === "skipped") continue
+        if (outcome === "offline") {
+          skippedOffline += 1
+          continue
+        }
+        attempted += 1
+        if (outcome === "error") errors += 1
+      }
+
+      if (!isMaintenanceActive(epoch)) return
+      if (errors > 0 || (attempted === 0 && skippedOffline > 0)) {
+        nextDelayMs = maintenanceRetryDelayMs
+        return
+      }
+      if (eligible.length === 0 && effectiveLastPollAt() === null) {
+        // Initial discovery has not finished yet; avoid stamping an unprobed DB.
+        nextDelayMs = maintenanceRetryDelayMs
+        return
+      }
+
+      const completedAtMs = now()
+      const completed = db.completeMaintenanceLease(GC_LEASE_META_KEY, owner, LAST_GC_META_KEY, completedAtMs)
+      acquired = false
+      if (completed) {
+        nextDelayMs = gcIntervalMs
+      } else {
+        const rem = remainingIntervalMs(readMetaTimestamp(LAST_GC_META_KEY), now(), gcIntervalMs)
+        nextDelayMs = rem > 0 ? Math.max(10, rem) : maintenanceRetryDelayMs
+      }
+    } catch {
+      // Automatic GC is best effort; leave last_gc_at_ms untouched and retry later.
+      nextDelayMs = maintenanceRetryDelayMs
+    } finally {
+      if (acquired) {
+        try {
+          db.releaseMaintenanceLease(GC_LEASE_META_KEY, owner)
+        } catch {
+          // Database may already be closed; the lease TTL will expire it.
+        }
+      }
+      autoGcInFlight = false
+      if (isMaintenanceActive(epoch)) {
+        scheduleAutoGcIn(nextDelayMs, epoch)
+      } else if (poll && started && !stopped && gcTimer === null) {
+        scheduleAutoGcFromDb(maintenanceEpoch)
+      }
+    }
+  }
+
+  function stopMaintenance(): void {
+    maintenanceEpoch += 1
+    startupRefresh = null
+    if (pruneTimer !== null) {
+      clearTimeout(pruneTimer)
+      pruneTimer = null
+    }
+    if (gcTimer !== null) {
+      clearTimeout(gcTimer)
+      gcTimer = null
+    }
+    const cancelYield = cancelPruneYield
+    cancelPruneYield = null
+    cancelYield?.()
+    const cancelRefresh = cancelGcRefreshWait
+    cancelGcRefreshWait = null
+    cancelRefresh?.()
+    // Prune batches are synchronous, so a stopped pass is strictly paused
+    // between batches; release its lease now before a caller can close `db`.
+    // An in-flight auto GC keeps its lease until its active remote command
+    // settles so a replacement broker cannot overlap it.
+    const pruneOwner = activePruneLeaseOwner
+    if (pruneOwner !== null) {
+      activePruneLeaseOwner = null
+      try {
+        db.releaseMaintenanceLease(PRUNE_LEASE_META_KEY, pruneOwner)
+      } catch {
+        // Database may already be closed; the lease TTL will expire it.
+      }
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
   /* Lifecycle                                                              */
   /* ---------------------------------------------------------------------- */
 
@@ -4026,7 +4540,14 @@ export function createBroker(
 
     if (!poll) return
 
-    void refresh({ repos: true }).catch(() => {})
+    const epoch = ++maintenanceEpoch
+    const initial = refresh({ repos: true })
+      .then(() => {})
+      .catch(() => {})
+      .finally(() => {
+        if (startupRefresh === initial) startupRefresh = null
+      })
+    startupRefresh = initial
 
     const add = (fn: () => void, ms: number): void => {
       const timer = setInterval(fn, ms)
@@ -4039,22 +4560,15 @@ export function createBroker(
     }, TIER_A_INTERVAL_MS)
 
     add(() => {
-      try {
-        db.pruneTelemetry(now())
-      } catch {
-        // Pruning is best effort.
-      }
-    }, PRUNE_INTERVAL_MS)
-
-    add(() => {
-      void clean({ dry_run: false }).catch(() => {})
-    }, GC_INTERVAL_MS)
-
-    add(() => {
       void reapTasks().catch(() => {
         // Reap again next tick.
       })
     }, REAPER_INTERVAL_MS)
+
+    // Schedule hourly prune and automatic GC from persisted last-success
+    // timestamps so frequent plugin reloads cannot starve either job.
+    schedulePruneFromDb(epoch)
+    scheduleAutoGcFromDb(epoch)
   }
 
   function stop(): void {
@@ -4062,6 +4576,7 @@ export function createBroker(
     started = false
     for (const timer of timers) clearInterval(timer)
     timers.length = 0
+    stopMaintenance()
     if (detachedTimer !== null) {
       clearTimeout(detachedTimer)
       detachedTimer = null

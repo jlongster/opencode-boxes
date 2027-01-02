@@ -61,6 +61,9 @@ const DEFAULT_DB_PATH = path.join(homedir(), ".local/share/opencode-machines/fle
 /** Master boxes (local/role master) must never be assigned work. */
 const MASTER_TASK_ABORT = "master box cannot be assigned tasks"
 
+/** Default row budget per bounded `pruneTelemetryBatch()` transaction. */
+export const DEFAULT_PRUNE_BATCH_SIZE = 2_000
+
 /**
  * Schema is created idempotently on every open. Every object is prefixed
  * `_fleet_` so the store can share a file if it is ever embedded elsewhere.
@@ -569,6 +572,27 @@ function summarizeClaims(
   }
 }
 
+/** Parse a JSON maintenance lease stored in `_fleet_meta`; corrupt values read as unheld. */
+function parseMaintenanceLease(raw: string | null): { owner: string; expiresAtMs: number } | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as { owner?: unknown; expires_at_ms?: unknown }
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.owner === "string" &&
+      parsed.owner.length > 0 &&
+      typeof parsed.expires_at_ms === "number" &&
+      Number.isFinite(parsed.expires_at_ms)
+    ) {
+      return { owner: parsed.owner, expiresAtMs: parsed.expires_at_ms }
+    }
+  } catch {
+    // Corrupt lease metadata must never wedge background maintenance.
+  }
+  return null
+}
+
 /** Snapshot status is derived from box state first, then telemetry freshness. */
 function snapshotStatus(box: BoxRow, latest: LoadSample | null, nowMs: number): SnapshotBox["status"] {
   if (box.state === "disabled") return "disabled"
@@ -711,6 +735,58 @@ export class FleetDb {
       value,
       nowMs,
     )
+  }
+
+  /**
+   * Atomically acquire or renew a short-lived maintenance lease in `_fleet_meta`
+   * so overlapping broker generations or processes do not run the same
+   * background prune or GC pass concurrently.
+   */
+  tryAcquireMaintenanceLease(
+    key: string,
+    owner: string,
+    nowMs: number,
+    ttlMs: number,
+  ): { acquired: boolean; expiresAtMs: number } {
+    const ttl = Number.isFinite(ttlMs) && ttlMs > 0 ? Math.floor(ttlMs) : 1
+    return this.atomic(() => {
+      const existing = parseMaintenanceLease(this.getMeta(key))
+      if (existing && existing.owner !== owner && existing.expiresAtMs > nowMs) {
+        return { acquired: false, expiresAtMs: existing.expiresAtMs }
+      }
+      const expiresAtMs = nowMs + ttl
+      this.setMeta(key, JSON.stringify({ owner, expires_at_ms: expiresAtMs }), nowMs)
+      return { acquired: true, expiresAtMs }
+    })
+  }
+
+  /**
+   * Record a maintenance job's last-success timestamp and release its lease in
+   * one transaction, only while `owner` still holds the lease.
+   */
+  completeMaintenanceLease(
+    leaseKey: string,
+    owner: string,
+    lastSuccessKey: string,
+    completedAtMs: number,
+  ): boolean {
+    return this.atomic(() => {
+      const existing = parseMaintenanceLease(this.getMeta(leaseKey))
+      if (!existing || existing.owner !== owner) return false
+      this.setMeta(lastSuccessKey, String(completedAtMs), completedAtMs)
+      this.sqlRun("DELETE FROM _fleet_meta WHERE key = ?", leaseKey)
+      return true
+    })
+  }
+
+  /** Release a maintenance lease only while `owner` still holds it. */
+  releaseMaintenanceLease(key: string, owner: string): boolean {
+    return this.atomic(() => {
+      const existing = parseMaintenanceLease(this.getMeta(key))
+      if (!existing || existing.owner !== owner) return false
+      this.sqlRun("DELETE FROM _fleet_meta WHERE key = ?", key)
+      return true
+    })
   }
 
   // ---------------------------------------------------------------- plumbing
@@ -1051,15 +1127,185 @@ export class FleetDb {
     return 0
   }
 
+  /**
+   * Delete expired `_fleet_load_15s` rows via the `(box_id, at_ms)` clustered
+   * primary key (skip-scanning distinct `box_id`s) so large backlogs neither
+   * full-scan the table nor require a blocking startup index build.
+   */
+  private deleteExpiredLoadSamples(
+    cutoffMs: number,
+    maxRows: number | null,
+  ): { deleted: number; hasMore: boolean } {
+    let deleted = 0
+    let remaining = maxRows === null ? Number.POSITIVE_INFINITY : maxRows
+    let cursor: number | null = null
+    let hasMore = false
+
+    const nextBox = (after: number | null): { box_id: number; at_ms: number } | null =>
+      after === null
+        ? this.sqlGet<{ box_id: number; at_ms: number }>(
+            "SELECT box_id, at_ms FROM _fleet_load_15s ORDER BY box_id ASC, at_ms ASC LIMIT 1",
+          )
+        : this.sqlGet<{ box_id: number; at_ms: number }>(
+            "SELECT box_id, at_ms FROM _fleet_load_15s WHERE box_id > ? ORDER BY box_id ASC, at_ms ASC LIMIT 1",
+            after,
+          )
+
+    while (remaining > 0) {
+      const row = nextBox(cursor)
+      if (!row) break
+      cursor = row.box_id
+      if (row.at_ms >= cutoffMs) continue
+
+      if (maxRows === null) {
+        deleted += this.sqlRun(
+          "DELETE FROM _fleet_load_15s WHERE box_id = ? AND at_ms < ?",
+          row.box_id,
+          cutoffMs,
+        )
+        continue
+      }
+
+      // `(box_id, at_ms)` is unique, so deleting `<= edges[0].at_ms` removes
+      // exactly `remaining` contiguous rows and `edges[1]` tells us if more
+      // expired rows stay on this box without an extra query.
+      const edges = this.sqlAll<{ at_ms: number }>(
+        "SELECT at_ms FROM _fleet_load_15s WHERE box_id = ? AND at_ms < ? ORDER BY at_ms ASC LIMIT 2 OFFSET ?",
+        row.box_id,
+        cutoffMs,
+        remaining - 1,
+      )
+      if (edges.length > 0) {
+        const changes = this.sqlRun(
+          "DELETE FROM _fleet_load_15s WHERE box_id = ? AND at_ms <= ?",
+          row.box_id,
+          edges[0].at_ms,
+        )
+        deleted += changes
+        remaining -= changes
+        if (edges.length > 1) {
+          hasMore = true
+          break
+        }
+      } else {
+        const changes = this.sqlRun(
+          "DELETE FROM _fleet_load_15s WHERE box_id = ? AND at_ms < ?",
+          row.box_id,
+          cutoffMs,
+        )
+        deleted += changes
+        remaining -= changes
+      }
+    }
+
+    if (!hasMore && maxRows !== null && remaining <= 0 && cursor !== null) {
+      let probeCursor: number = cursor
+      while (true) {
+        const row = nextBox(probeCursor)
+        if (!row) break
+        probeCursor = row.box_id
+        if (row.at_ms < cutoffMs) {
+          hasMore = true
+          break
+        }
+      }
+    }
+
+    return { deleted, hasMore }
+  }
+
+  /**
+   * Delete at most `maxRows` expired telemetry, terminal task, and settled
+   * queue-wait rows in one short transaction. Expired wait tickets and stale
+   * fairness grants (already strictly row-capped) are pruned once `hasMore`
+   * reaches `false`.
+   */
+  pruneTelemetryBatch(
+    nowMs: number = Date.now(),
+    maxRows: number = DEFAULT_PRUNE_BATCH_SIZE,
+  ): { rawDeleted: number; rollupDeleted: number; tasksDeleted: number; queueWaitsDeleted: number; hasMore: boolean } {
+    const budget = Number.isFinite(maxRows) ? Math.max(1, Math.floor(maxRows)) : DEFAULT_PRUNE_BATCH_SIZE
+    return this.atomic(() => {
+      const rawCutoff = nowMs - RAW_RETENTION_MS
+      const taskCutoff = nowMs - TASK_RETENTION_MS
+      let remaining = budget
+      let hasMore = false
+
+      const raw = this.deleteExpiredLoadSamples(rawCutoff, remaining)
+      const rawDeleted = raw.deleted
+      remaining -= rawDeleted
+      if (raw.hasMore) hasMore = true
+
+      let tasksDeleted = 0
+      if (remaining > 0) {
+        tasksDeleted = this.sqlRun(
+          `DELETE FROM _fleet_task
+           WHERE id IN (
+             SELECT id FROM _fleet_task
+             WHERE status IN ('done','failed','cancelled','expired')
+               AND (ended_at_ms < ? OR (ended_at_ms IS NULL AND heartbeat_at_ms < ?))
+             LIMIT ?
+           )`,
+          taskCutoff,
+          taskCutoff,
+          remaining,
+        )
+        remaining -= tasksDeleted
+      }
+      if (!hasMore && remaining <= 0) {
+        const moreTask = this.sqlGet<{ one: number }>(
+          `SELECT 1 AS one FROM _fleet_task
+           WHERE status IN ('done','failed','cancelled','expired')
+             AND (ended_at_ms < ? OR (ended_at_ms IS NULL AND heartbeat_at_ms < ?))
+           LIMIT 1`,
+          taskCutoff,
+          taskCutoff,
+        )
+        if (moreTask) hasMore = true
+      }
+
+      let queueWaitsDeleted = 0
+      if (remaining > 0) {
+        queueWaitsDeleted = this.sqlRun(
+          `DELETE FROM _fleet_queue_wait
+           WHERE id IN (
+             SELECT id FROM _fleet_queue_wait
+             WHERE ended_at_ms < ?
+             ORDER BY ended_at_ms ASC
+             LIMIT ?
+           )`,
+          taskCutoff,
+          remaining,
+        )
+        remaining -= queueWaitsDeleted
+      }
+      if (!hasMore && remaining <= 0) {
+        const moreWait = this.sqlGet<{ one: number }>(
+          "SELECT 1 AS one FROM _fleet_queue_wait WHERE ended_at_ms < ? LIMIT 1",
+          taskCutoff,
+        )
+        if (moreWait) hasMore = true
+      }
+
+      if (!hasMore) {
+        this.pruneExpiredWaits(nowMs)
+        this.pruneWaitGrants(nowMs)
+      }
+
+      return { rawDeleted, rollupDeleted: 0, tasksDeleted, queueWaitsDeleted, hasMore }
+    })
+  }
+
   pruneTelemetry(nowMs: number = Date.now()): { rawDeleted: number; rollupDeleted: number; tasksDeleted: number } {
     return this.atomic(() => {
-      const rawDeleted = this.sqlRun("DELETE FROM _fleet_load_15s WHERE at_ms < ?", nowMs - RAW_RETENTION_MS)
+      const rawDeleted = this.deleteExpiredLoadSamples(nowMs - RAW_RETENTION_MS, null).deleted
       const rollupDeleted = 0
       const taskCutoff = nowMs - TASK_RETENTION_MS
       const tasksDeleted = this.sqlRun(
         `DELETE FROM _fleet_task
          WHERE status IN ('done','failed','cancelled','expired')
-           AND COALESCE(ended_at_ms, heartbeat_at_ms) < ?`,
+           AND (ended_at_ms < ? OR (ended_at_ms IS NULL AND heartbeat_at_ms < ?))`,
+        taskCutoff,
         taskCutoff,
       )
       this.sqlRun("DELETE FROM _fleet_queue_wait WHERE ended_at_ms < ?", taskCutoff)
