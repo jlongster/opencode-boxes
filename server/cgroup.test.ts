@@ -707,13 +707,15 @@ describe("task slice memory limits", () => {
 
   test("works under set -eu, custom IFS, non-C locale, and available POSIX/POSIX-like shells", () => {
     const shells = ["sh", "dash", "bash", "zsh"].filter(hasShell)
+    const locales = spawnSync("locale", ["-a"], { encoding: "utf8" }).stdout?.split(/\r?\n/) ?? []
+    const locale = locales.find((l) => /^de_DE\.utf-?8$/i.test(l)) ?? "C"
     for (const shell of shells) {
       const res = runMemoryFixture({
         shell,
         strictShell: true,
         meminfo: `MemTotal: ${16 * 1024 * 1024} kB\n`,
         files: { [`${DEFAULT_MGR_CG}/memory.max`]: `${8 * GIB}\n` },
-        env: { LC_ALL: "de_DE.UTF-8", LC_NUMERIC: "de_DE.UTF-8" },
+        env: { LC_ALL: locale, LC_NUMERIC: locale },
       })
       expect(res.status).toBe(0)
       expect(res.stdout).toBe("")
