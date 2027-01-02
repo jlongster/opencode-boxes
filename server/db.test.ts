@@ -11,6 +11,7 @@ import {
   STALE_AFTER_MS,
   TASK_RETENTION_MS,
   TIER_A_INTERVAL_MS,
+  WAIT_GRANT_RETENTION_MS,
 } from "./types.ts"
 import type { CheckoutRow, LoadSample } from "./types.ts"
 
@@ -1425,6 +1426,123 @@ describe("sizing stats and trailing idle preservation", () => {
     expect(stats.claims.exclusive_idle_tail_sec_in_window).toBe(1620)
     expect(stats.claims.active_count).toBe(2)
     expect(stats.claims.active_idle_sec_max).toBe(120)
+  })
+})
+
+describe("durable wait queue", () => {
+  function insert(
+    db: FleetDb,
+    id: string,
+    overrides: Partial<Parameters<FleetDb["insertWait"]>[0]> = {},
+  ) {
+    return db.insertWait({
+      id,
+      claimKey: null,
+      sessionId: "ses_a",
+      size: "small",
+      mode: "exclusive",
+      isLong: false,
+      boxKey: null,
+      title: id,
+      kind: null,
+      requestJson: "{}",
+      enqueuedAtMs: BASE,
+      deadlineMs: BASE + 300_000,
+      ownerBroker: "brk_1",
+      blockedReason: "busy",
+      ...overrides,
+    })
+  }
+
+  test("wait_seq and wait_grant_seq stay monotonic across deletes and database reopen", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "fleet-wait-seq-"))
+    const dbPath = path.join(dir, "fleet.db")
+    try {
+      const db1 = FleetDb.open(dbPath)
+      const w1 = insert(db1, "wait_1", { claimKey: "ck-1" })
+      const w2 = insert(db1, "wait_2")
+      expect([w1.seq, w2.seq]).toEqual([1, 2])
+      expect(db1.deleteWait("wait_1")).toBe(true)
+      expect(db1.deleteWait("wait_2")).toBe(true)
+      expect(db1.recordWaitGrant("small", "ses_a", BASE)).toBe(1)
+      expect(db1.recordWaitGrant("small", null, BASE + 100)).toBe(2)
+      expect(db1.recordWaitGrant("large", "ses_a", BASE + 200)).toBe(3)
+      db1.close()
+
+      const db2 = FleetDb.open(dbPath)
+      const w3 = insert(db2, "wait_3")
+      expect(w3.seq).toBe(3)
+      expect(db2.recordWaitGrant("small", "ses_b", BASE + 300)).toBe(4)
+      const grants = db2.getWaitGrantMap()
+      expect(grants.get("small\0ses_a")).toBe(1)
+      expect(grants.get("large\0ses_a")).toBe(3)
+      expect(grants.get("small\0ses_b")).toBe(4)
+      expect(grants.size).toBe(3)
+      db2.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("detachBrokerWaits caps by deadline, never extends detached rows, and caps count keeping earliest seq", () => {
+    const db = openDb()
+    insert(db, "wait_short", { deadlineMs: BASE + 5_000 })
+    insert(db, "wait_1", { deadlineMs: BASE + 300_000 })
+    insert(db, "wait_2", { deadlineMs: BASE + 300_000 })
+    insert(db, "wait_3", { deadlineMs: BASE + 300_000 })
+    insert(db, "wait_other", { ownerBroker: "brk_2", deadlineMs: BASE + 300_000 })
+
+    const surviving = db.detachBrokerWaits("brk_1", BASE + 1_000, 30_000, 3)
+    expect(surviving.get("wait_short")).toBe(BASE + 5_000)
+    expect(surviving.get("wait_1")).toBe(BASE + 31_000)
+    expect(surviving.get("wait_2")).toBe(BASE + 31_000)
+    // Earliest seq values are kept; wait_3 (seq 4) is evicted and omitted from surviving.
+    expect(surviving.has("wait_3")).toBe(false)
+    expect(db.getWait("wait_3")).toBeNull()
+    // Another broker's attached ticket is untouched.
+    expect(db.getWait("wait_other")?.state).toBe("attached")
+    expect(db.getWait("wait_other")?.owner_broker).toBe("brk_2")
+    expect(db.nextDetachedExpiryMs()).toBe(BASE + 5_000)
+
+    // Repeated recovery/detach never extends already-detached rows, and prunes expired ones.
+    const recovered = db.recoverOrphanedWaits("brk_3", BASE + 10_000, 30_000, 10)
+    expect(recovered.detached).toBe(1)
+    expect(recovered.pruned).toBe(1) // wait_short expired at BASE + 5_000
+    expect(db.getWait("wait_short")).toBeNull()
+    expect(db.getWait("wait_1")?.reconnect_until_ms).toBe(BASE + 31_000)
+    expect(db.getWait("wait_other")?.reconnect_until_ms).toBe(BASE + 40_000)
+  })
+
+  test("pruneWaitGrants and pruneTelemetry bound fairness rows by age (keeping active waiters) and row cap", () => {
+    const db = openDb()
+    const now = BASE + WAIT_GRANT_RETENTION_MS + 60_000
+    db.recordWaitGrant("small", "ses_old_idle", BASE)
+    db.recordWaitGrant("small", "ses_old_waiting", BASE + 100)
+    db.recordWaitGrant("small", "ses_recent", now - 1_000)
+    insert(db, "wait_active", { sessionId: "ses_old_waiting", enqueuedAtMs: now - 500, deadlineMs: now + 60_000 })
+    insert(db, "wait_expired", { sessionId: "ses_gone", enqueuedAtMs: BASE, deadlineMs: BASE + 1_000 })
+
+    // pruneTelemetry keeps its existing return shape while pruning expired waits and stale grants.
+    expect(db.pruneTelemetry(now)).toEqual({ rawDeleted: 0, rollupDeleted: 0, tasksDeleted: 0 })
+    expect(db.getWait("wait_expired")).toBeNull()
+    expect(db.getWait("wait_active")).not.toBeNull()
+    expect([...db.getWaitGrantMap().keys()].sort()).toEqual(["small\0ses_old_waiting", "small\0ses_recent"])
+
+    // Strict row cap drops the lowest grant_seq rows even when an older waiter exists.
+    db.recordWaitGrant("small", "ses_new_1", now, 2)
+    expect([...db.getWaitGrantMap().keys()].sort()).toEqual(["small\0ses_new_1", "small\0ses_recent"])
+    expect(db.pruneWaitGrants(now, 1)).toBe(1)
+    expect([...db.getWaitGrantMap().keys()]).toEqual(["small\0ses_new_1"])
+  })
+
+  test("deleteWaitIfOwned respects broker ownership and optional detached deletion", () => {
+    const db = openDb()
+    insert(db, "wait_1", { ownerBroker: "brk_1" })
+    expect(db.deleteWaitIfOwned("wait_1", "brk_2", true)).toBe(false)
+    db.detachBrokerWaits("brk_1", BASE, 30_000)
+    expect(db.deleteWaitIfOwned("wait_1", "brk_1", false)).toBe(false)
+    expect(db.deleteWaitIfOwned("wait_1", "brk_1", true)).toBe(true)
+    expect(db.getWait("wait_1")).toBeNull()
   })
 })
 

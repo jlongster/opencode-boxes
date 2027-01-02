@@ -92,7 +92,10 @@ export function createToolDefinitions(broker: FleetBroker) {
         "reserved free workers for short work. Pass queue: true (or queue_wait_ms, alias wait_ms) to wait in the " +
         "fair queue instead of failing when no box is free. The wait ends when the call is aborted (its job " +
         "cancelled) or withdrawn with boxes.cancel_wait; a queued pick pinned with box waits for that box only, " +
-        "even while others are free. Use dry_run to inspect the ranking without claiming. " +
+        "even while others are free. If a broker reload stops a queued wait before claiming, it returns " +
+        "ok: false, retryable: true with wait_id and retry_until_ms; retry before retry_until_ms with the same " +
+        "placement parameters and wait_id (or the same claim_key, which also survives a hard restart) to keep " +
+        "your queue position. Use dry_run to inspect the ranking without claiming. " +
         "A pinned pick (box: \"worker-1\") whose size or est_cores/est_ram_mb exceeds that box's hardware fails " +
         "fast and is never queued: it returns ok: false, unsatisfiable: true, and a reason naming the box's real " +
         "cores and RAM. " +
@@ -133,6 +136,9 @@ export function createToolDefinitions(broker: FleetBroker) {
         "released automatically when that shell exits). " +
         "wait_ms is the command-exit wait; queue / queue_wait_ms wait in the fair queue for a box, and " +
         "long / est_duration_min mark long work that leaves reserved capacity for short work. " +
+        "If a broker reload stops a queued wait before claiming a box or starting a shell, it returns " +
+        "ok: false, retryable: true with wait_id and retry_until_ms; retry before retry_until_ms with the same " +
+        "placement parameters and wait_id (or the same claim_key) to keep your queue position. " +
         "A pinned run whose size or est_cores/est_ram_mb exceeds the pinned box's hardware fails fast " +
         "(ok: false, unsatisfiable: true, never queued) with the box's real cores and RAM. " +
         "size defaults to \"small\" (4 vCPU, 8 GB): agent edits, light tests, docs, single renders. Ask for " +
@@ -293,6 +299,10 @@ export function createRpcHandlers(broker: FleetBroker) {
     cancel_wait: async (input: any) => cancelWaits(broker, input, undefined),
     release: async (input: any) => {
       const id = String(input.task_id)
+      if (id.startsWith("wait_") && typeof broker.cancelWait === "function") {
+        const withdrawn = broker.cancelWait({ id })
+        return { ok: withdrawn.length > 0, task: null, withdrawn }
+      }
       const task = broker.release(id, {
         ...(input.status !== undefined ? { status: input.status } : {}),
         ...(input.error !== undefined ? { error: input.error } : {}),
@@ -837,6 +847,7 @@ function readOptions(raw: any): PluginOptions {
   if (typeof raw.serverUrl === "string") options.serverUrl = raw.serverUrl
   if (typeof raw.poll === "boolean") options.poll = raw.poll
   if (typeof raw.reservedFreeBoxes === "number") options.reservedFreeBoxes = raw.reservedFreeBoxes
+  if (typeof raw.queueReconnectGraceMs === "number") options.queueReconnectGraceMs = raw.queueReconnectGraceMs
   return options as PluginOptions
 }
 
@@ -893,6 +904,7 @@ function toPickRequest(input: any): PickRequest {
     "long",
     "queue",
     "queue_wait_ms",
+    "wait_id",
   ]
   for (const field of copy) {
     if (input?.[field] !== undefined) out[field] = input[field]
@@ -988,6 +1000,8 @@ function compactPickResult(result: any) {
     excluded: result.excluded ?? [],
     queued_wait_ms: result.queued_wait_ms ?? null,
     wait_id: result.wait_id ?? null,
+    retryable: Boolean(result.retryable),
+    retry_until_ms: result.retry_until_ms ?? null,
   }
 }
 
@@ -1007,6 +1021,9 @@ function compactRunResult(result: RunResult) {
     unsatisfiable: Boolean(result.unsatisfiable),
     selected: result.selected ? compactRanked(result.selected) : null,
     queued_wait_ms: result.queued_wait_ms ?? null,
+    wait_id: result.wait_id ?? null,
+    retryable: Boolean(result.retryable),
+    retry_until_ms: result.retry_until_ms ?? null,
   }
 }
 
@@ -1183,6 +1200,10 @@ export function parseSessionEndEvent(
           : null
   if (!kind) return null
   const payload = event.data ?? event.properties ?? event.payload ?? {}
+  // Server shutdown publishes `session.execution.interrupted` with `reason: "shutdown"`
+  // while keeping the session's execution claim for restart recovery; keep its
+  // detached queue tickets until they are resumed or their reconnect window expires.
+  if (kind === "interrupted" && payload.reason === "shutdown") return null
   const sessionId = payload.sessionID ?? payload.session_id ?? payload.info?.id ?? payload.id
   if (typeof sessionId !== "string" || !sessionId) return null
   return { type: kind, sessionId }

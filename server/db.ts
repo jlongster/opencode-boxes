@@ -14,12 +14,15 @@ import path from "node:path"
 import {
   DEFAULT_GRACE_SEC,
   DEFAULT_STATS_WINDOW_MS,
+  MAX_DETACHED_WAITS,
+  MAX_WAIT_GRANT_ROWS,
   RAW_RETENTION_MS,
   SNAPSHOT_HISTORY_LIMIT,
   STALE_AFTER_MS,
   TASK_RETENTION_MS,
   TIER_A_INTERVAL_MS,
   classifyBoxSize,
+  WAIT_GRANT_RETENTION_MS,
   defaultSlots,
   isMasterBox,
   normalizeRepoSlug,
@@ -46,6 +49,7 @@ import type {
   TaskRow,
   TaskStatus,
   WaitQueueEntry,
+  WaitRow,
 } from "./types.ts"
 
 /** Values bun:sqlite accepts as bound parameters. */
@@ -202,6 +206,42 @@ CREATE TABLE IF NOT EXISTS _fleet_task_repo (
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS _fleet_idx_task_repo_checkout ON _fleet_task_repo (checkout_path, active_lock);
+
+CREATE TABLE IF NOT EXISTS _fleet_wait (
+  id TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL UNIQUE,
+  claim_key TEXT,
+  session_id TEXT,
+  size TEXT NOT NULL CHECK (size IN ('small','large')),
+  mode TEXT NOT NULL DEFAULT 'exclusive' CHECK (mode IN ('exclusive','readonly')),
+  is_long INTEGER NOT NULL DEFAULT 0 CHECK (is_long IN (0, 1)),
+  box_key TEXT,
+  title TEXT NOT NULL DEFAULT '',
+  kind TEXT,
+  request_json TEXT NOT NULL,
+  enqueued_at_ms INTEGER NOT NULL,
+  deadline_ms INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('attached','detached')),
+  owner_broker TEXT,
+  detached_at_ms INTEGER,
+  reconnect_until_ms INTEGER,
+  blocked_reason TEXT,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_state_deadline ON _fleet_wait (state, deadline_ms);
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_reconnect ON _fleet_wait (reconnect_until_ms);
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_session ON _fleet_wait (session_id);
+CREATE UNIQUE INDEX IF NOT EXISTS _fleet_idx_wait_claim_key ON _fleet_wait (claim_key) WHERE claim_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS _fleet_wait_grant (
+  size TEXT NOT NULL CHECK (size IN ('small','large')),
+  session_id TEXT NOT NULL,
+  grant_seq INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (size, session_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_grant_seq ON _fleet_wait_grant (grant_seq);
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_grant_updated ON _fleet_wait_grant (updated_at_ms);
 
 -- Hard master exclusion: a task row can never reference a box that is the
 -- master, locally hosted, or labelled master. The ranker also refuses these,
@@ -1023,7 +1063,363 @@ export class FleetDb {
         taskCutoff,
       )
       this.sqlRun("DELETE FROM _fleet_queue_wait WHERE ended_at_ms < ?", taskCutoff)
+      this.pruneExpiredWaits(nowMs)
+      this.pruneWaitGrants(nowMs)
       return { rawDeleted, rollupDeleted, tasksDeleted }
+    })
+  }
+
+  // -------------------------------------------------------------- wait queue
+
+  private nextWaitCounter(metaKey: "wait_seq" | "wait_grant_seq", tableMax: number, nowMs: number): number {
+    const raw = this.getMeta(metaKey)
+    const parsed = raw !== null ? Number.parseInt(raw, 10) : 0
+    const stored = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+    const next = Math.max(stored, tableMax) + 1
+    this.setMeta(metaKey, String(next), nowMs)
+    return next
+  }
+
+  insertWait(input: {
+    id: string
+    claimKey: string | null
+    sessionId: string | null
+    size: BoxSize
+    mode: TaskMode
+    isLong: boolean
+    boxKey: string | null
+    title: string
+    kind: string | null
+    requestJson: string
+    enqueuedAtMs: number
+    deadlineMs: number
+    ownerBroker: string
+    blockedReason: string | null
+  }): WaitRow {
+    return this.atomic(() => {
+      const maxRow = this.sqlGet<{ max_seq: number }>("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM _fleet_wait")
+      const seq = this.nextWaitCounter("wait_seq", maxRow?.max_seq ?? 0, input.enqueuedAtMs)
+      this.sqlRun(
+        `INSERT INTO _fleet_wait (
+           id, seq, claim_key, session_id, size, mode, is_long, box_key,
+           title, kind, request_json, enqueued_at_ms, deadline_ms,
+           state, owner_broker, detached_at_ms, reconnect_until_ms,
+           blocked_reason, updated_at_ms
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'attached',?,NULL,NULL,?,?)`,
+        input.id,
+        seq,
+        input.claimKey,
+        input.sessionId,
+        input.size,
+        input.mode,
+        input.isLong ? 1 : 0,
+        input.boxKey,
+        input.title,
+        input.kind,
+        input.requestJson,
+        input.enqueuedAtMs,
+        input.deadlineMs,
+        input.ownerBroker,
+        input.blockedReason,
+        input.enqueuedAtMs,
+      )
+      const row = this.getWait(input.id)
+      if (!row) throw new Error(`queued wait ${input.id} disappeared`)
+      return row
+    })
+  }
+
+  /** Re-attach a live caller to an existing ticket, preserving id, seq, and enqueued_at_ms. */
+  attachWait(input: {
+    id: string
+    ownerBroker: string
+    deadlineMs: number
+    title: string
+    kind: string | null
+    requestJson: string
+    blockedReason: string | null
+    nowMs: number
+  }): WaitRow | null {
+    return this.atomic(() => {
+      const changed = this.sqlRun(
+        `UPDATE _fleet_wait SET
+           state = 'attached',
+           owner_broker = ?,
+           detached_at_ms = NULL,
+           reconnect_until_ms = NULL,
+           deadline_ms = ?,
+           title = ?,
+           kind = ?,
+           request_json = ?,
+           blocked_reason = ?,
+           updated_at_ms = ?
+         WHERE id = ?`,
+        input.ownerBroker,
+        input.deadlineMs,
+        input.title,
+        input.kind,
+        input.requestJson,
+        input.blockedReason,
+        input.nowMs,
+        input.id,
+      )
+      return changed > 0 ? this.getWait(input.id) : null
+    })
+  }
+
+  getWait(id: string): WaitRow | null {
+    return this.sqlGet<WaitRow>("SELECT * FROM _fleet_wait WHERE id = ?", id)
+  }
+
+  getWaitByClaimKey(claimKey: string): WaitRow | null {
+    return this.sqlGet<WaitRow>("SELECT * FROM _fleet_wait WHERE claim_key = ? LIMIT 1", claimKey)
+  }
+
+  listWaits(): WaitRow[] {
+    return this.sqlAll<WaitRow>("SELECT * FROM _fleet_wait ORDER BY seq ASC")
+  }
+
+  setWaitBlockedReason(id: string, reason: string | null, nowMs: number): void {
+    this.sqlRun("UPDATE _fleet_wait SET blocked_reason = ?, updated_at_ms = ? WHERE id = ?", reason, nowMs, id)
+  }
+
+  clearWaitClaimKey(id: string, nowMs: number): void {
+    this.sqlRun("UPDATE _fleet_wait SET claim_key = NULL, updated_at_ms = ? WHERE id = ?", nowMs, id)
+  }
+
+  deleteWait(id: string): boolean {
+    return this.sqlRun("DELETE FROM _fleet_wait WHERE id = ?", id) > 0
+  }
+
+  /** Delete a ticket only while this broker owns it (or optionally while still detached). */
+  deleteWaitIfOwned(id: string, ownerBroker: string, allowDetached: boolean = false): boolean {
+    if (allowDetached) {
+      return (
+        this.sqlRun(
+          "DELETE FROM _fleet_wait WHERE id = ? AND ((state = 'attached' AND owner_broker = ?) OR state = 'detached')",
+          id,
+          ownerBroker,
+        ) > 0
+      )
+    }
+    return (
+      this.sqlRun(
+        "DELETE FROM _fleet_wait WHERE id = ? AND state = 'attached' AND owner_broker = ?",
+        id,
+        ownerBroker,
+      ) > 0
+    )
+  }
+
+  deleteWaitsMatching(selector: { id?: string; claim_key?: string; session_id?: string }): string[] {
+    const where: string[] = []
+    const params: SqlValue[] = []
+    if (selector.id != null) {
+      where.push("id = ?")
+      params.push(selector.id)
+    }
+    if (selector.claim_key != null) {
+      where.push("claim_key = ?")
+      params.push(selector.claim_key)
+    }
+    if (selector.session_id != null) {
+      where.push("session_id = ?")
+      params.push(selector.session_id)
+    }
+    if (where.length === 0) return []
+    return this.atomic(() => {
+      const clause = where.join(" AND ")
+      const rows = this.sqlAll<{ id: string }>(`SELECT id FROM _fleet_wait WHERE ${clause}`, ...params)
+      if (rows.length === 0) return []
+      this.sqlRun(`DELETE FROM _fleet_wait WHERE ${clause}`, ...params)
+      return rows.map((row) => row.id)
+    })
+  }
+
+  /**
+   * Detach tickets owned by a stopping broker for a bounded reconnect window.
+   * Already-detached rows are never extended. Returns surviving detached `id -> reconnect_until_ms`.
+   */
+  detachBrokerWaits(
+    ownerBroker: string,
+    nowMs: number,
+    reconnectGraceMs: number,
+    maxDetached: number = MAX_DETACHED_WAITS,
+  ): Map<string, number> {
+    const grace = Math.max(0, Math.floor(reconnectGraceMs))
+    return this.atomic(() => {
+      this.sqlRun(
+        `UPDATE _fleet_wait SET
+           state = 'detached',
+           owner_broker = NULL,
+           detached_at_ms = ?,
+           reconnect_until_ms = MIN(deadline_ms, ?),
+           updated_at_ms = ?
+         WHERE state = 'attached' AND owner_broker = ?`,
+        nowMs,
+        nowMs + grace,
+        nowMs,
+        ownerBroker,
+      )
+      this.pruneExpiredWaits(nowMs, maxDetached)
+      const rows = this.sqlAll<{ id: string; reconnect_until_ms: number }>(
+        `SELECT id, COALESCE(reconnect_until_ms, deadline_ms) AS reconnect_until_ms
+           FROM _fleet_wait
+          WHERE state = 'detached' AND deadline_ms > ? AND COALESCE(reconnect_until_ms, deadline_ms) > ?`,
+        nowMs,
+        nowMs,
+      )
+      const surviving = new Map<string, number>()
+      for (const row of rows) surviving.set(row.id, row.reconnect_until_ms)
+      return surviving
+    })
+  }
+
+  /**
+   * On broker boot, detach any ticket left `attached` by a prior or crashed
+   * broker (fencing the old broker out) without extending already-detached rows.
+   */
+  recoverOrphanedWaits(
+    ownerBroker: string,
+    nowMs: number,
+    reconnectGraceMs: number,
+    maxDetached: number = MAX_DETACHED_WAITS,
+  ): { detached: number; pruned: number } {
+    const grace = Math.max(0, Math.floor(reconnectGraceMs))
+    return this.atomic(() => {
+      const detached = this.sqlRun(
+        `UPDATE _fleet_wait SET
+           state = 'detached',
+           owner_broker = NULL,
+           detached_at_ms = ?,
+           reconnect_until_ms = MIN(deadline_ms, ?),
+           updated_at_ms = ?
+         WHERE state = 'attached' AND (owner_broker IS NULL OR owner_broker != ?)`,
+        nowMs,
+        nowMs + grace,
+        nowMs,
+        ownerBroker,
+      )
+      const pruned = this.pruneExpiredWaits(nowMs, maxDetached)
+      return { detached, pruned }
+    })
+  }
+
+  /** Remove expired wait tickets and cap surviving detached rows (earliest seq kept). */
+  pruneExpiredWaits(nowMs: number = Date.now(), maxDetached: number = MAX_DETACHED_WAITS): number {
+    const cap = Math.max(0, Math.floor(maxDetached))
+    return this.atomic(() => {
+      const expired = this.sqlRun(
+        `DELETE FROM _fleet_wait
+          WHERE deadline_ms <= ?
+             OR (state = 'detached' AND reconnect_until_ms IS NOT NULL AND reconnect_until_ms <= ?)`,
+        nowMs,
+        nowMs,
+      )
+      const overflow = this.sqlRun(
+        `DELETE FROM _fleet_wait
+          WHERE id IN (
+            SELECT id FROM _fleet_wait
+             WHERE state = 'detached'
+             ORDER BY seq ASC
+             LIMIT -1 OFFSET ?
+          )`,
+        cap,
+      )
+      return expired + overflow
+    })
+  }
+
+  /** Remove only expired detached tickets so attached callers still settle with a timeout reason. */
+  pruneExpiredDetachedWaits(nowMs: number = Date.now()): number {
+    return this.sqlRun(
+      `DELETE FROM _fleet_wait
+        WHERE state = 'detached'
+          AND (deadline_ms <= ? OR (reconnect_until_ms IS NOT NULL AND reconnect_until_ms <= ?))`,
+      nowMs,
+      nowMs,
+    )
+  }
+
+  nextDetachedExpiryMs(): number | null {
+    const row = this.sqlGet<{ next_ms: number | null }>(
+      `SELECT MIN(MIN(deadline_ms, COALESCE(reconnect_until_ms, deadline_ms))) AS next_ms
+         FROM _fleet_wait
+        WHERE state = 'detached'`,
+    )
+    return row?.next_ms ?? null
+  }
+
+  /** Per-`(size, session)` last queued grant sequence, keyed by `size + "\0" + session_id`. */
+  getWaitGrantMap(): Map<string, number> {
+    const rows = this.sqlAll<{ size: BoxSize; session_id: string; grant_seq: number }>(
+      "SELECT size, session_id, grant_seq FROM _fleet_wait_grant",
+    )
+    const map = new Map<string, number>()
+    for (const row of rows) map.set(row.size + "\0" + row.session_id, row.grant_seq)
+    return map
+  }
+
+  recordWaitGrant(
+    size: BoxSize,
+    sessionId: string | null,
+    nowMs: number,
+    maxRows: number = MAX_WAIT_GRANT_ROWS,
+  ): number {
+    const cap = Math.max(0, Math.floor(maxRows))
+    return this.atomic(() => {
+      const maxRow = this.sqlGet<{ max_seq: number }>(
+        "SELECT COALESCE(MAX(grant_seq), 0) AS max_seq FROM _fleet_wait_grant",
+      )
+      const seq = this.nextWaitCounter("wait_grant_seq", maxRow?.max_seq ?? 0, nowMs)
+      if (sessionId) {
+        this.sqlRun(
+          `INSERT INTO _fleet_wait_grant (size, session_id, grant_seq, updated_at_ms)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(size, session_id) DO UPDATE SET
+             grant_seq = excluded.grant_seq,
+             updated_at_ms = excluded.updated_at_ms`,
+          size,
+          sessionId,
+          seq,
+          nowMs,
+        )
+        this.sqlRun(
+          `DELETE FROM _fleet_wait_grant
+            WHERE grant_seq <= COALESCE(
+              (SELECT grant_seq FROM _fleet_wait_grant ORDER BY grant_seq DESC LIMIT 1 OFFSET ?),
+              -1
+            )`,
+          cap,
+        )
+      }
+      return seq
+    })
+  }
+
+  /** Prune stale fairness grant history by age (keeping active waiters) and enforce a strict row cap. */
+  pruneWaitGrants(nowMs: number = Date.now(), maxRows: number = MAX_WAIT_GRANT_ROWS): number {
+    const cap = Math.max(0, Math.floor(maxRows))
+    return this.atomic(() => {
+      const stale = this.sqlRun(
+        `DELETE FROM _fleet_wait_grant
+          WHERE updated_at_ms < ?
+            AND NOT EXISTS (
+              SELECT 1 FROM _fleet_wait w
+               WHERE w.size = _fleet_wait_grant.size
+                 AND w.session_id = _fleet_wait_grant.session_id
+            )`,
+        nowMs - WAIT_GRANT_RETENTION_MS,
+      )
+      const overflow = this.sqlRun(
+        `DELETE FROM _fleet_wait_grant
+          WHERE grant_seq <= COALESCE(
+            (SELECT grant_seq FROM _fleet_wait_grant ORDER BY grant_seq DESC LIMIT 1 OFFSET ?),
+            -1
+          )`,
+        cap,
+      )
+      return stale + overflow
     })
   }
 

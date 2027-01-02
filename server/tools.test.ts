@@ -868,8 +868,150 @@ describe("queued waits end with their caller (#240)", () => {
       type: "deleted",
       sessionId: "ses_c",
     })
+    expect(
+      parseSessionEndEvent({ type: "session.execution.interrupted", data: { sessionID: "ses_b", reason: "user" } }),
+    ).toEqual({ type: "interrupted", sessionId: "ses_b" })
+    expect(
+      parseSessionEndEvent({
+        type: "session.execution.interrupted",
+        data: { sessionID: "ses_b", reason: "superseded" },
+      }),
+    ).toEqual({ type: "interrupted", sessionId: "ses_b" })
+    expect(
+      parseSessionEndEvent({
+        type: "session.execution.interrupted",
+        data: { sessionID: "ses_b", reason: "inactivity" },
+      }),
+    ).toEqual({ type: "interrupted", sessionId: "ses_b" })
+    // Shutdown keeps the session's execution claim for restart recovery.
+    expect(
+      parseSessionEndEvent({ type: "session.execution.interrupted", data: { sessionID: "ses_b", reason: "shutdown" } }),
+    ).toBeNull()
     expect(parseSessionEndEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } })).toBeNull()
     expect(parseSessionEndEvent({ type: "shell.exited", data: { sessionID: "ses_a" } })).toBeNull()
+  })
+
+  test("pick and run forward wait_id and expose retryable reload metadata; RPC release withdraws wait ids", async () => {
+    expect(BoxesRpc.methods.pick.input.properties.wait_id.type).toBe("string")
+    expect(BoxesRpc.methods.run.input.properties.wait_id.type).toBe("string")
+
+    const { broker, calls } = createFakeBroker()
+    broker.pickOrWait = async (request: any, opts: any) => {
+      calls.pickOrWait.push({ request, opts })
+      return {
+        ok: false,
+        box: null,
+        selected: null,
+        task: null,
+        reason: "broker stopped",
+        ranked: [],
+        excluded: [],
+        wait_id: "wait_42",
+        retryable: true,
+        retry_until_ms: 123_456,
+      }
+    }
+    broker.run = async (request: any, opts: any) => {
+      calls.run.push({ request, opts })
+      return {
+        ok: false,
+        box: null,
+        task_id: null,
+        shell_id: null,
+        workdir: null,
+        status: null,
+        exited: false,
+        exit_code: null,
+        output_tail: null,
+        lease_released: false,
+        selected: null,
+        reason: "broker stopped",
+        wait_id: "wait_43",
+        retryable: true,
+        retry_until_ms: 234_567,
+      }
+    }
+
+    const definitions = new Map(createToolDefinitions(broker).map((definition) => [definition.name, definition]))
+    const pickRes: any = await definitions
+      .get("pick")!
+      .execute({ title: "retry", queue: true, wait_id: "wait_42" }, { sessionID: "ses_a" })
+    expect(calls.pickOrWait[0].request.wait_id).toBe("wait_42")
+    expect(pickRes.output.wait_id).toBe("wait_42")
+    expect(pickRes.output.retryable).toBe(true)
+    expect(pickRes.output.retry_until_ms).toBe(123_456)
+
+    const runRes: any = await definitions
+      .get("run")!
+      .execute({ command: "echo hi", queue: true, wait_id: "wait_43" }, { sessionID: "ses_a" })
+    expect(calls.run[0].request.wait_id).toBe("wait_43")
+    expect(runRes.output.wait_id).toBe("wait_43")
+    expect(runRes.output.retryable).toBe(true)
+    expect(runRes.output.retry_until_ms).toBe(234_567)
+
+    const handlers = createRpcHandlers(broker)
+    const withdrawn: any = await handlers.release({ task_id: "wait_9" })
+    expect(withdrawn.ok).toBe(true)
+    expect(withdrawn.task).toBeNull()
+    expect(withdrawn.withdrawn).toHaveLength(1)
+    expect(calls.release).toHaveLength(0)
+  })
+
+  test("plugin.setup single-Location stop-then-start reload preserves queue position and honors queueReconnectGraceMs", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "boxes-plugin-reload-"))
+    const dbPath = path.join(dir, "fleet.db")
+    const options = {
+      dbPath,
+      poll: false,
+      boxesFile: path.join(dir, "missing-boxes.json"),
+      serverUrl: "http://127.0.0.1:9",
+      queueReconnectGraceMs: 12_000,
+    }
+    const boot = async () => {
+      const tools = new Map<string, any>()
+      const cleanup = await plugin.setup({
+        options,
+        tool: {
+          transform: async (cb: any) => cb({ namespace: () => {}, add: (def: any) => tools.set(def.name, def) }),
+        },
+      })
+      return { tools, cleanup }
+    }
+    try {
+      const first = await boot()
+      const waitingA = first.tools
+        .get("pick")
+        .execute({ title: "A", queue: true, queue_wait_ms: 60_000 }, { sessionID: "ses_a" })
+      const beforeStop = Date.now()
+      await first.cleanup()
+      const stoppedA = await waitingA
+      expect(stoppedA.output.ok).toBe(false)
+      expect(stoppedA.output.reason).toBe("broker stopped")
+      expect(stoppedA.output.retryable).toBe(true)
+      expect(typeof stoppedA.output.wait_id).toBe("string")
+      expect(stoppedA.output.retry_until_ms).toBeGreaterThanOrEqual(beforeStop + 11_000)
+      expect(stoppedA.output.retry_until_ms).toBeLessThanOrEqual(Date.now() + 12_500)
+
+      // Host activates the new plugin generation after closing the old scope.
+      const second = await boot()
+      const waitingB = second.tools
+        .get("pick")
+        .execute({ title: "B", queue: true, queue_wait_ms: 60_000 }, { sessionID: "ses_b" })
+      const resumedA = second.tools
+        .get("pick")
+        .execute({ title: "A", queue: true, queue_wait_ms: 60_000, wait_id: stoppedA.output.wait_id }, { sessionID: "ses_a" })
+
+      const listed = await second.tools.get("list").execute({ history_limit: 0 })
+      expect(listed.output.wait_queue.map((entry: any) => [entry.title, entry.state])).toEqual([
+        ["A", "attached"],
+        ["B", "attached"],
+      ])
+
+      await second.cleanup()
+      await Promise.all([waitingB, resumedA])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

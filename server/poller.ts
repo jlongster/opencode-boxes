@@ -37,6 +37,8 @@ import { countFreeWorkersBySize, pinnedUnsatisfiableReason, rankBoxes } from "./
 import { buildLegacyWorkerBusyScript, createDefaultTransport } from "./transport.ts"
 import type { BoxTransportRunner, ShellStatusInfo } from "./transport.ts"
 import {
+  DEFAULT_QUEUE_RECONNECT_GRACE_MS,
+  MAX_QUEUE_RECONNECT_GRACE_MS,
   classifyBoxSize,
   expandHomePath,
   isGcEnabled,
@@ -47,6 +49,7 @@ import {
   resolveRequestSize,
 } from "./types.ts"
 import type {
+  BoxCandidate,
   BoxRow,
   BoxSize,
   BoxState,
@@ -65,9 +68,12 @@ import type {
   RegisterBoxInput,
   RunRequest,
   RunResult,
+  TaskMode,
   TaskOwnerView,
   TaskRow,
   WaitQueueEntry,
+  WaitRow,
+  WaitState,
 } from "./types.ts"
 
 /*
@@ -108,6 +114,11 @@ const DEFAULT_RESERVED_FREE_BOXES = 1
 const DEFAULT_QUEUE_WAIT_MS = 300_000
 /** Hard cap on any queued wait (30 minutes). */
 const MAX_QUEUE_WAIT_MS = 1_800_000
+/** Maximum consecutive in-process re-attaches by a live shared-broker proxy across reloads. */
+const MAX_PROXY_REATTACHES = 8
+/** Largest safe 32-bit signed delay for `setTimeout`. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+const DETACHED_BLOCKED_REASON = "awaiting caller retry after broker reload"
 /** Bound on cached session titles, so a long-lived broker cannot grow without limit. */
 const SESSION_TITLE_CACHE_MAX = 500
 /** How long `snapshotWithTitles()` waits for fresh titles before answering anyway. */
@@ -205,12 +216,13 @@ interface ActiveExecuteCall {
 interface WaitQueueWaiter {
   readonly id: string
   readonly seq: number
-  readonly request: PickRequest
+  request: PickRequest
   /** Box size this waiter needs, resolved once at enqueue time. */
   readonly size: BoxSize
   readonly sessionId: string | null
   readonly enqueuedAtMs: number
   readonly deadlineMs: number
+  readonly signal?: AbortSignal
   timer: ReturnType<typeof setTimeout> | null
   settled: boolean
   resolve: (result: PickResult) => void
@@ -219,6 +231,18 @@ interface WaitQueueWaiter {
   /** Detaches the caller's abort listener once the waiter settles. */
   detach: (() => void) | null
 }
+
+interface FairKey {
+  readonly size: BoxSize
+  readonly lastGrant: number
+  readonly seq: number
+}
+
+type WaitTicketResolution =
+  | { readonly kind: "none" }
+  | { readonly kind: "resume"; readonly row: WaitRow }
+  | { readonly kind: "replace_claim_key"; readonly row: WaitRow }
+  | { readonly kind: "reject"; readonly result: PickResult }
 
 /** The public broker contract used by server.ts, tools and tests. */
 export interface FleetBroker {
@@ -476,6 +500,146 @@ function resolveReservedFreeBoxes(value: number | undefined): number {
   return DEFAULT_RESERVED_FREE_BOXES
 }
 
+function resolveQueueReconnectGraceMs(value: number | undefined): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.min(MAX_QUEUE_RECONNECT_GRACE_MS, Math.max(0, Math.floor(value)))
+  }
+  return DEFAULT_QUEUE_RECONNECT_GRACE_MS
+}
+
+function normalizeOptionalKey(value: string | undefined | null): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null
+}
+
+function normalizeConstraintText(value: string | undefined | null): string | null {
+  if (typeof value !== "string") return null
+  const trimmed = value.trim().toLowerCase()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+function normalizeTags(tags: readonly string[] | undefined): string[] {
+  if (!Array.isArray(tags) || tags.length === 0) return []
+  return [...new Set(tags.map((tag) => String(tag).trim().toLowerCase()).filter((tag) => tag.length > 0))].sort()
+}
+
+function isWaitRowLive(row: WaitRow, atMs: number): boolean {
+  if (atMs >= row.deadline_ms) return false
+  if (row.state === "detached" && row.reconnect_until_ms !== null && atMs >= row.reconnect_until_ms) return false
+  return true
+}
+
+/**
+ * Persist only placement/display fields from a `PickRequest`. In particular,
+ * `boxes.run` spreads `RunRequest` into `PickRequest`, so `command` must never
+ * be serialized into `_fleet_wait`.
+ */
+function serializeWaitRequest(request: PickRequest): string {
+  const clean: Record<string, unknown> = {}
+  if (request.title !== undefined) clean.title = request.title
+  if (request.kind !== undefined) clean.kind = request.kind
+  if (request.repos !== undefined) clean.repos = request.repos
+  if (request.mode !== undefined) clean.mode = request.mode
+  if (request.est_ram_mb !== undefined) clean.est_ram_mb = request.est_ram_mb
+  if (request.est_cores !== undefined) clean.est_cores = request.est_cores
+  if (request.size !== undefined) clean.size = request.size
+  if (request.os !== undefined) clean.os = request.os
+  if (request.arch !== undefined) clean.arch = request.arch
+  if (request.tags !== undefined) clean.tags = request.tags
+  if (request.need_paired !== undefined) clean.need_paired = request.need_paired
+  if (request.box !== undefined) clean.box = request.box
+  if (request.caller_session !== undefined) clean.caller_session = request.caller_session
+  if (request.est_duration_min !== undefined) clean.est_duration_min = request.est_duration_min
+  if (request.long !== undefined) clean.long = request.long
+  if (request.reserved_free_boxes !== undefined) clean.reserved_free_boxes = request.reserved_free_boxes
+  return JSON.stringify(clean)
+}
+
+function parseWaitRequest(row: WaitRow): PickRequest {
+  let parsed: Record<string, unknown> = {}
+  try {
+    const value = JSON.parse(row.request_json)
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      parsed = value as Record<string, unknown>
+    }
+  } catch {
+    // Fall back to the authoritative columns so a corrupt row cannot break placement.
+  }
+  return {
+    ...(parsed as PickRequest),
+    size: row.size,
+    mode: row.mode,
+    long: row.is_long === 1,
+    ...(row.box_key !== null ? { box: row.box_key } : { box: undefined }),
+    ...(row.session_id !== null ? { caller_session: row.session_id } : {}),
+  }
+}
+
+/** Whether a retry may inherit an existing wait ticket's queue position. */
+function isWaitCompatible(row: WaitRow, request: PickRequest): boolean {
+  if (row.size !== resolveRequestSize(request)) return false
+  if (row.mode !== (request.mode ?? "exclusive")) return false
+  if ((row.is_long === 1) !== isLongTaskRequest(request)) return false
+  if ((row.box_key ?? null) !== (request.box ?? null)) return false
+  const stored = parseWaitRequest(row)
+  if (normalizeConstraintText(stored.os) !== normalizeConstraintText(request.os)) return false
+  if (normalizeConstraintText(stored.arch) !== normalizeConstraintText(request.arch)) return false
+  if (Boolean(stored.need_paired) !== Boolean(request.need_paired)) return false
+  if ((stored.est_cores ?? null) !== (request.est_cores ?? null)) return false
+  if ((stored.est_ram_mb ?? null) !== (request.est_ram_mb ?? null)) return false
+  const storedTags = normalizeTags(stored.tags)
+  const reqTags = normalizeTags(request.tags)
+  if (storedTags.length !== reqTags.length) return false
+  for (let i = 0; i < storedTags.length; i++) {
+    if (storedTags[i] !== reqTags[i]) return false
+  }
+  return true
+}
+
+function lastGrantFrom(grants: ReadonlyMap<string, number>, size: BoxSize, sessionId: string | null): number {
+  if (!sessionId) return 0
+  return grants.get(size + "\0" + sessionId) ?? 0
+}
+
+/**
+ * Fair order: waiting large requests before small ones (a freed large box goes
+ * to waiting large work first), then the oldest per-size grant, then strict
+ * enqueue order (anonymous waiters are plain FIFO).
+ */
+function compareFairKey(a: FairKey, b: FairKey): number {
+  const sizeA = a.size === "large" ? 0 : 1
+  const sizeB = b.size === "large" ? 0 : 1
+  if (sizeA !== sizeB) return sizeA - sizeB
+  if (a.lastGrant !== b.lastGrant) return a.lastGrant - b.lastGrant
+  return a.seq - b.seq
+}
+
+function withdrawnResult(reason: string, waitId?: string): PickResult {
+  return {
+    ok: false,
+    box: null,
+    selected: null,
+    task: null,
+    reason,
+    ranked: [],
+    excluded: [],
+    ...(waitId !== undefined ? { wait_id: waitId } : {}),
+  }
+}
+
+function stoppedResult(retryUntilMs?: number | null): PickResult {
+  const retryable = typeof retryUntilMs === "number" && Number.isFinite(retryUntilMs)
+  return {
+    ok: false,
+    box: null,
+    selected: null,
+    task: null,
+    reason: "broker stopped",
+    ranked: [],
+    excluded: [],
+    ...(retryable ? { retryable: true, retry_until_ms: retryUntilMs } : {}),
+  }
+}
+
 export function createBroker(
   opts: PluginOptions & {
     db?: FleetDb
@@ -497,6 +661,10 @@ export function createBroker(
   const scanRoots = opts.scanRoots ?? ["~/projects"]
   /** Free workers long tasks must leave for short work. */
   const reservedFreeBoxes = resolveReservedFreeBoxes(opts.reservedFreeBoxes)
+  /** How long a detached queue ticket keeps its spot after a stop or reload. */
+  const reconnectGraceMs = resolveQueueReconnectGraceMs(opts.queueReconnectGraceMs)
+  /** Unique fencing identity for this broker instance's attached wait tickets. */
+  const brokerId = "brk_" + randomBytes(8).toString("hex")
 
   let serverHostname = hostname()
   let lastPollAtMs: number | null = null
@@ -543,14 +711,13 @@ export function createBroker(
   const sessionParentCache = new Map<string, string | null>()
   /** Session titles for `boxes.list`, bounded at SESSION_TITLE_CACHE_MAX entries. */
   const sessionTitleCache = new Map<string, string | null>()
-  /** Callers waiting for a free box, in enqueue order. */
+  /** Live in-memory callers attached to durable `_fleet_wait` tickets owned by this broker. */
   const waiters: WaitQueueWaiter[] = []
-  /** Monotonic enqueue id for waiters. */
-  let waitSeq = 0
-  /** Monotonic grant counter, used to rotate sessions fairly. */
-  let grantSeq = 0
-  /** Last grant sequence per `(size, session)`; older grants go first within a size. */
-  const lastGrantedSeq = new Map<string, number>()
+  /** Hint timer for the earliest expiring detached `_fleet_wait` ticket. */
+  let detachedTimer: ReturnType<typeof setTimeout> | null = null
+  /** Guards `drainWaitQueue()` against re-entry from `onChange` listeners. */
+  let draining = false
+  let drainRequested = false
 
   function emit(): void {
     for (const listener of [...listeners]) {
@@ -858,8 +1025,8 @@ export function createBroker(
       for (const task of db.listTasks({ activeOnly: true })) {
         if (task.owner_session) ids.add(task.owner_session)
       }
-      for (const waiter of waiters) {
-        if (waiter.sessionId) ids.add(waiter.sessionId)
+      for (const entry of listWaitQueue()) {
+        if (entry.session_id) ids.add(entry.session_id)
       }
       if (ids.size > 0) await waitWithTimeout(refreshSessionTitles(ids), SNAPSHOT_TITLE_TIMEOUT_MS)
     } catch {
@@ -1457,57 +1624,226 @@ export function createBroker(
   /* Placement                                                              */
   /* ---------------------------------------------------------------------- */
 
-  function pick(request: PickRequest): PickResult {
-    const atMs = request.now_ms ?? now()
-    let claimed = false
+  function existingLiveClaimInTx(request: PickRequest): PickResult | null {
+    const claimKey = normalizeOptionalKey(request.claim_key)
+    if (!claimKey) return null
+    const existing = db.getTaskByClaimKey(claimKey)
+    const live = existing !== null && (existing.status === "claimed" || existing.status === "running")
+    // A pinned retry only matches the live claim on that exact box. A
+    // finished claim, or one on another box, is a new claim (db.claimTask
+    // frees the stale key inside this transaction).
+    const boxMatches = !request.box || existing?.box_key === request.box
+    if (!existing || !live || !boxMatches) return null
+    return {
+      ok: true,
+      box: existing.box_key,
+      selected: null,
+      task: existing,
+      existing_claim: true,
+      reason: "existing claim for claim_key",
+      ranked: [],
+      excluded: [],
+    }
+  }
 
-    const result = db.withImmediateTransaction<PickResult>(() => {
-      // Expired leases are never freed here: only reapTasks() may expire a
-      // claim, and only after it checks the box for a live process. Expiring
-      // blind would let a second task clobber a still-running one (worker-8).
-      if (request.claim_key) {
-        const existing = db.getTaskByClaimKey(request.claim_key)
-        const live = existing !== null && (existing.status === "claimed" || existing.status === "running")
-        // A pinned retry only matches the live claim on that exact box. A
-        // finished claim, or one on another box, is a new claim (db.claimTask
-        // frees the stale key inside this transaction).
-        const boxMatches = !request.box || existing?.box_key === request.box
-        if (existing && live && boxMatches) {
-          return {
-            ok: true,
-            box: existing.box_key,
-            selected: null,
-            task: existing,
-            existing_claim: true,
-            reason: "existing claim for claim_key",
-            ranked: [],
-            excluded: [],
-          }
+  function resolveWaitTicketInTx(request: PickRequest, atMs: number, allowMutate: boolean): WaitTicketResolution {
+    const callerSession = request.caller_session ?? null
+    const waitId = normalizeOptionalKey(request.wait_id)
+    const claimKey = normalizeOptionalKey(request.claim_key)
+
+    if (waitId !== null) {
+      const row = db.getWait(waitId)
+      if (!row || !isWaitRowLive(row, atMs)) {
+        if (row && allowMutate) db.deleteWait(row.id)
+        return {
+          kind: "reject",
+          result: withdrawnResult(
+            "queue wait " + waitId + " is no longer active (expired, withdrawn, or already granted); retry without wait_id to enqueue again",
+            waitId,
+          ),
         }
       }
+      if ((row.session_id ?? null) !== callerSession) {
+        return {
+          kind: "reject",
+          result: withdrawnResult("queue wait " + waitId + " belongs to another session", waitId),
+        }
+      }
+      if (claimKey !== null && (row.claim_key ?? null) !== claimKey) {
+        return {
+          kind: "reject",
+          result: withdrawnResult("queue wait " + waitId + " does not match claim_key", waitId),
+        }
+      }
+      if (!isWaitCompatible(row, request)) {
+        return {
+          kind: "reject",
+          result: withdrawnResult("queue wait " + waitId + " does not match request placement constraints", waitId),
+        }
+      }
+      return { kind: "resume", row }
+    }
 
-      const candidates = db.listCandidates().map((candidate) => {
-        const deleting = gcInFlight.get(candidate.box.id)
-        if (!deleting || deleting.size === 0) return candidate
-        // A worktree being deleted must never be ranked as reusable.
-        return { ...candidate, checkouts: candidate.checkouts.filter((checkout) => !deleting.has(checkout.path)) }
-      })
-      const { ranked, excluded } = rankBoxes(candidates, {
-        ...request,
-        reserved_free_boxes: request.reserved_free_boxes ?? reservedFreeBoxes,
-        // A small pick must not steal a free large box while a large request
-        // waits; a large pick ignores the hint (it only wants large boxes).
-        large_waiter_pending: request.large_waiter_pending ?? hasWaitingLargeRequest(atMs),
+    if (claimKey !== null) {
+      const row = db.getWaitByClaimKey(claimKey)
+      if (!row) return { kind: "none" }
+      if (!isWaitRowLive(row, atMs)) {
+        // Free the expired row's unique claim_key; any stale local waiter still
+        // settles with a timeout because drainWaitQueue checks deadlineMs first.
+        if (allowMutate) db.deleteWait(row.id)
+        return { kind: "none" }
+      }
+      if ((row.session_id ?? null) !== callerSession) {
+        return {
+          kind: "reject",
+          result: withdrawnResult("claim_key is already queued by another session"),
+        }
+      }
+      if (!isWaitCompatible(row, request)) {
+        return { kind: "replace_claim_key", row }
+      }
+      return { kind: "resume", row }
+    }
+
+    return { kind: "none" }
+  }
+
+  /**
+   * Virtually reserve one eligible box for each live detached exclusive waiter
+   * strictly ahead of `request` in fair order. Detached tickets are never
+   * granted a lease (no ghost grants); they only prevent later callers from
+   * jumping ahead during the bounded reconnect grace window.
+   */
+  function heldBoxesForDetached(
+    candidates: readonly BoxCandidate[],
+    liveWaits: readonly WaitRow[],
+    request: PickRequest,
+    selfWait: WaitRow | null,
+    atMs: number,
+    hasLargeWaiter: boolean,
+  ): Map<number, string> {
+    const held = new Map<number, string>()
+    if ((request.mode ?? "exclusive") !== "exclusive") return held
+    const detached = liveWaits.filter(
+      (row) => row.state === "detached" && row.mode === "exclusive" && row.id !== selfWait?.id,
+    )
+    if (detached.length === 0) return held
+
+    // Simulate per-(size, session) grant rotation as each detached waiter holds
+    // a box so two detached waits from session A (A1, A2) cannot both hold free
+    // boxes ahead of session B (B1) when two boxes are free.
+    const simGrants = new Map(db.getWaitGrantMap())
+    let simGrantSeq = 0
+    for (const seq of simGrants.values()) {
+      if (seq > simGrantSeq) simGrantSeq = seq
+    }
+    const callerSize = resolveRequestSize(request)
+    const callerSession = request.caller_session ?? null
+    const callerSeq = selfWait ? selfWait.seq : Number.POSITIVE_INFINITY
+    const pending = [...detached]
+
+    while (pending.length > 0) {
+      const callerKey: FairKey = {
+        size: callerSize,
+        lastGrant: lastGrantFrom(simGrants, callerSize, callerSession),
+        seq: callerSeq,
+      }
+      let bestIndex = 0
+      let bestKey: FairKey = {
+        size: pending[0].size,
+        lastGrant: lastGrantFrom(simGrants, pending[0].size, pending[0].session_id),
+        seq: pending[0].seq,
+      }
+      for (let i = 1; i < pending.length; i++) {
+        const candidateKey: FairKey = {
+          size: pending[i].size,
+          lastGrant: lastGrantFrom(simGrants, pending[i].size, pending[i].session_id),
+          seq: pending[i].seq,
+        }
+        if (compareFairKey(candidateKey, bestKey) < 0) {
+          bestIndex = i
+          bestKey = candidateKey
+        }
+      }
+      if (compareFairKey(bestKey, callerKey) >= 0) break
+      const [row] = pending.splice(bestIndex, 1)
+      if (row.claim_key) {
+        const existing = db.getTaskByClaimKey(row.claim_key)
+        const live = existing !== null && (existing.status === "claimed" || existing.status === "running")
+        if (live && (!row.box_key || existing.box_key === row.box_key)) continue
+      }
+      const remaining = held.size === 0 ? candidates : candidates.filter((c) => !held.has(c.box.id))
+      if (remaining.length === 0) break
+      const waitReq = parseWaitRequest(row)
+      const ranked = rankBoxes(remaining, {
+        ...waitReq,
+        reserved_free_boxes: waitReq.reserved_free_boxes ?? reservedFreeBoxes,
+        large_waiter_pending: hasLargeWaiter,
         now_ms: atMs,
-      })
+      }).ranked
+      if (ranked.length > 0) {
+        held.set(ranked[0].box_id, row.id)
+        simGrantSeq += 1
+        if (row.session_id) simGrants.set(row.size + "\0" + row.session_id, simGrantSeq)
+      }
+    }
+    return held
+  }
 
-      if (ranked.length === 0) {
-        // A pinned request whose hardware can never satisfy it (wrong size,
-        // too few cores/RAM, wrong OS/arch, master, unknown box) must fail
-        // fast: waiting in the queue cannot change the box's hardware.
-        const permanent = pinnedUnsatisfiableReason(candidates, request)
-        if (permanent !== null) {
-          return {
+  /** Rank and (unless `dry_run`) claim a box; caller must hold `BEGIN IMMEDIATE`. */
+  function pickInTx(
+    request: PickRequest,
+    atMs: number,
+    selfWait: WaitRow | null,
+  ): { result: PickResult; claimed: boolean } {
+    // Expired leases are never freed here: only reapTasks() may expire a
+    // claim, and only after it checks the box for a live process. Expiring
+    // blind would let a second task clobber a still-running one (worker-8).
+    const existing = existingLiveClaimInTx(request)
+    if (existing) return { result: existing, claimed: false }
+
+    const candidates = db.listCandidates().map((candidate) => {
+      const deleting = gcInFlight.get(candidate.box.id)
+      if (!deleting || deleting.size === 0) return candidate
+      // A worktree being deleted must never be ranked as reusable.
+      return { ...candidate, checkouts: candidate.checkouts.filter((checkout) => !deleting.has(checkout.path)) }
+    })
+    const liveWaits = db.listWaits().filter((row) => isWaitRowLive(row, atMs))
+    const hasLargeWaiter = liveWaits.some((row) => row.size === "large" && row.id !== selfWait?.id)
+    const heldByBoxId = heldBoxesForDetached(candidates, liveWaits, request, selfWait, atMs, hasLargeWaiter)
+    const available = heldByBoxId.size === 0 ? candidates : candidates.filter((c) => !heldByBoxId.has(c.box.id))
+
+    const { ranked, excluded: rawExcluded } = rankBoxes(available, {
+      ...request,
+      reserved_free_boxes: request.reserved_free_boxes ?? reservedFreeBoxes,
+      // A small pick must not steal a free large box while a large request
+      // waits; a large pick ignores the hint (it only wants large boxes).
+      large_waiter_pending: request.large_waiter_pending ?? hasLargeWaiter,
+      now_ms: atMs,
+    })
+    const excluded: ExcludedBox[] = [...rawExcluded]
+    if (heldByBoxId.size > 0) {
+      for (const candidate of candidates) {
+        const holder = heldByBoxId.get(candidate.box.id)
+        if (!holder) continue
+        excluded.push({
+          box_key: candidate.box.key,
+          reason:
+            request.box && candidate.box.key !== request.box
+              ? "not pinned box"
+              : "held for reconnecting queued waiter " + holder,
+        })
+      }
+    }
+
+    if (ranked.length === 0) {
+      // Check full (unfiltered) candidates so a temporarily held pinned box is
+      // never misreported as unregistered/unsatisfiable, while a real hardware
+      // mismatch still fails fast.
+      const permanent = pinnedUnsatisfiableReason(candidates, request)
+      if (permanent !== null) {
+        return {
+          result: {
             ok: false,
             box: null,
             selected: null,
@@ -1516,9 +1852,12 @@ export function createBroker(
             reason: permanent,
             ranked: [],
             excluded,
-          }
+          },
+          claimed: false,
         }
-        return {
+      }
+      return {
+        result: {
           ok: false,
           box: null,
           selected: null,
@@ -1526,15 +1865,18 @@ export function createBroker(
           reason: buildNoBoxReason(excluded, request.box),
           ranked: [],
           excluded,
-        }
+        },
+        claimed: false,
       }
+    }
 
-      // ranked[0] is the best worker even when every worker is busy
-      // (admissible=false); the master can never appear here.
-      const winner = ranked[0]
+    // ranked[0] is the best worker even when every worker is busy
+    // (admissible=false); the master can never appear here.
+    const winner = ranked[0]
 
-      if (request.dry_run) {
-        return {
+    if (request.dry_run) {
+      return {
+        result: {
           ok: true,
           box: winner.box_key,
           selected: winner,
@@ -1542,71 +1884,73 @@ export function createBroker(
           reason: winner.summary,
           ranked,
           excluded,
-        }
+        },
+        claimed: false,
       }
+    }
 
-      const mode = request.mode ?? "exclusive"
-      const repos = request.repos ?? []
-      const taskId = nextId("tsk")
-      const winnerBox = db.getBoxById(winner.box_id)
-      // Tier B checkout paths are canonical (absolute); expand the scan root
-      // the same way so a planned worktree path is real, not a literal "~/".
-      const homeDir = winnerBox?.home_dir ?? deriveHomeDir(winner.repo_matches)
-      const root = expandHomePath(winnerBox?.scan_roots[0] ?? "~/projects", homeDir)
-      const assignedPaths: Array<string | null> = winner.repo_matches.map((match) => {
-        if (!match.needs_worktree) return match.checkout_path
-        return managedWorktreePath(root, normalizeRepoSlug(match.repo), taskId)
-      })
-      const claim = db.claimTask({
-        id: taskId,
-        boxId: winner.box_id,
-        title: request.title || "task",
-        kind: request.kind ?? null,
-        ownerSession: request.caller_session ?? null,
-        ownerAgent: request.caller_agent ?? null,
-        mode,
-        estRamBytes: Math.round((request.est_ram_mb ?? 0) * 1024 * 1024),
-        estCores: request.est_cores ?? (mode === "readonly" ? 0.25 : 1),
-        graceSec: request.grace_sec ?? DEFAULT_GRACE_SEC,
-        claimKey: request.claim_key ?? null,
-        repos: winner.repo_matches.map((match, idx) => ({
-          repoSlug: match.repo,
-          checkoutPath: assignedPaths[idx],
-          targetCommit: repos[idx]?.commit ?? null,
-          targetBranch: repos[idx]?.branch ?? null,
-          mode: repos[idx]?.mode ?? mode,
+    const mode = request.mode ?? "exclusive"
+    const repos = request.repos ?? []
+    const taskId = nextId("tsk")
+    const winnerBox = db.getBoxById(winner.box_id)
+    // Tier B checkout paths are canonical (absolute); expand the scan root
+    // the same way so a planned worktree path is real, not a literal "~/".
+    const homeDir = winnerBox?.home_dir ?? deriveHomeDir(winner.repo_matches)
+    const root = expandHomePath(winnerBox?.scan_roots[0] ?? "~/projects", homeDir)
+    const assignedPaths: Array<string | null> = winner.repo_matches.map((match) => {
+      if (!match.needs_worktree) return match.checkout_path
+      return managedWorktreePath(root, normalizeRepoSlug(match.repo), taskId)
+    })
+    const claim = db.claimTask({
+      id: taskId,
+      boxId: winner.box_id,
+      title: request.title || "task",
+      kind: request.kind ?? null,
+      ownerSession: request.caller_session ?? null,
+      ownerAgent: request.caller_agent ?? null,
+      mode,
+      estRamBytes: Math.round((request.est_ram_mb ?? 0) * 1024 * 1024),
+      estCores: request.est_cores ?? (mode === "readonly" ? 0.25 : 1),
+      graceSec: request.grace_sec ?? DEFAULT_GRACE_SEC,
+      claimKey: normalizeOptionalKey(request.claim_key),
+      repos: winner.repo_matches.map((match, idx) => ({
+        repoSlug: match.repo,
+        checkoutPath: assignedPaths[idx],
+        targetCommit: repos[idx]?.commit ?? null,
+        targetBranch: repos[idx]?.branch ?? null,
+        mode: repos[idx]?.mode ?? mode,
+      })),
+      nowMs: atMs,
+    })
+
+    // The lease that SQLite committed is authoritative, not the ranking that
+    // proposed it. A retry can return an existing live claim (possibly on a
+    // different box than `winner`), so every reported field is derived from
+    // this exact row.
+    const committed = db.getTask(claim.task.id) ?? claim.task
+    if (committed.status !== "claimed" && committed.status !== "running") {
+      throw new Error(
+        `pick committed task ${committed.id} is ${committed.status}, not a live lease`,
+      )
+    }
+    let selected: RankedBox | null
+    if (committed.box_id === winner.box_id && committed.box_key === winner.box_key) {
+      selected = {
+        ...winner,
+        box_id: committed.box_id,
+        box_key: committed.box_key,
+        repo_matches: winner.repo_matches.map((match, idx) => ({
+          ...match,
+          checkout_path: assignedPaths[idx],
         })),
-        nowMs: atMs,
-      })
-
-      claimed = !claim.existing
-      // The lease that SQLite committed is authoritative, not the ranking that
-      // proposed it. A retry can return an existing live claim (possibly on a
-      // different box than `winner`), so every reported field is derived from
-      // this exact row.
-      const committed = db.getTask(claim.task.id) ?? claim.task
-      if (committed.status !== "claimed" && committed.status !== "running") {
-        throw new Error(
-          `pick committed task ${committed.id} is ${committed.status}, not a live lease`,
-        )
       }
-      let selected: RankedBox | null
-      if (committed.box_id === winner.box_id && committed.box_key === winner.box_key) {
-        selected = {
-          ...winner,
-          box_id: committed.box_id,
-          box_key: committed.box_key,
-          repo_matches: winner.repo_matches.map((match, idx) => ({
-            ...match,
-            checkout_path: assignedPaths[idx],
-          })),
-        }
-      } else {
-        // `claim.existing` answered with a live task on another box: never
-        // report `winner`'s box as if it held that lease.
-        selected = ranked.find((row) => row.box_id === committed.box_id) ?? null
-      }
-      return {
+    } else {
+      // `claim.existing` answered with a live task on another box: never
+      // report `winner`'s box as if it held that lease.
+      selected = ranked.find((row) => row.box_id === committed.box_id) ?? null
+    }
+    return {
+      result: {
         ok: true,
         box: committed.box_key,
         selected,
@@ -1617,75 +1961,297 @@ export function createBroker(
           : "all workers busy; picked least-contended: " + winner.summary,
         ranked,
         excluded,
+      },
+      claimed: !claim.existing,
+    }
+  }
+
+  function releaseReplacedClaimKeyInTx(
+    row: WaitRow,
+    atMs: number,
+  ): { deletedDetached: boolean; clearedWaitId: string | null } {
+    if (row.state === "detached") {
+      db.deleteWait(row.id)
+      return { deletedDetached: true, clearedWaitId: null }
+    }
+    db.clearWaitClaimKey(row.id, atMs)
+    return { deletedDetached: false, clearedWaitId: row.id }
+  }
+
+  function removeSatisfiedClaimWaitInTx(
+    request: PickRequest,
+    existingBoxKey: string | null | undefined,
+  ): { removedId: string | null; deletedDetached: boolean } {
+    const claimKey = normalizeOptionalKey(request.claim_key)
+    if (!claimKey) return { removedId: null, deletedDetached: false }
+    const row = db.getWaitByClaimKey(claimKey)
+    if (!row || (row.session_id ?? null) !== (request.caller_session ?? null)) {
+      return { removedId: null, deletedDetached: false }
+    }
+    if (row.box_key && existingBoxKey && row.box_key !== existingBoxKey) {
+      return { removedId: null, deletedDetached: false }
+    }
+    db.deleteWait(row.id)
+    return { removedId: row.id, deletedDetached: row.state === "detached" }
+  }
+
+  function applyLocalWaitSideEffects(supersededId: string | null, clearedWaitId: string | null): void {
+    if (clearedWaitId) {
+      const local = waiters.find((w) => !w.settled && w.id === clearedWaitId)
+      if (local) local.request = { ...local.request, claim_key: undefined }
+    }
+    if (supersededId) {
+      const local = waiters.find((w) => !w.settled && w.id === supersededId)
+      if (local) settleLocalWaiter(local, withdrawnResult("queue wait superseded by retry"))
+    }
+  }
+
+  /**
+   * Prune expired detached tickets before an external pick so a newcomer cannot
+   * snipe a box that an already-attached waiter behind the expired hold owns.
+   */
+  function flushExpiredDetachedBeforePick(): void {
+    if (draining || stopped) return
+    const pruned = db.pruneExpiredDetachedWaits(now())
+    if (pruned <= 0) return
+    if (waiters.length > 0) {
+      drainWaitQueue()
+    } else {
+      scheduleDetachedExpiry()
+      emit()
+    }
+  }
+
+  function pick(request: PickRequest): PickResult {
+    if (!request.dry_run) flushExpiredDetachedBeforePick()
+    const clockMs = now()
+    const atMs = request.now_ms ?? clockMs
+    const allowMutate = !request.dry_run
+
+    const tx = db.withImmediateTransaction(() => {
+      const existing = existingLiveClaimInTx(request)
+      if (existing) {
+        const cleaned = allowMutate
+          ? removeSatisfiedClaimWaitInTx(request, existing.box)
+          : { removedId: null, deletedDetached: false }
+        return {
+          result: existing,
+          notify: cleaned.removedId !== null,
+          supersededId: cleaned.removedId,
+          clearedWaitId: null as string | null,
+          detachedChanged: cleaned.deletedDetached,
+          deletedDetached: cleaned.deletedDetached,
+        }
       }
+
+      const ticket = resolveWaitTicketInTx(request, atMs, allowMutate && request.now_ms === undefined)
+      if (ticket.kind === "reject") {
+        return {
+          result: ticket.result,
+          notify: false,
+          supersededId: null as string | null,
+          clearedWaitId: null as string | null,
+          detachedChanged: false,
+          deletedDetached: false,
+        }
+      }
+
+      const selfWait = ticket.kind === "resume" ? ticket.row : null
+      const effective =
+        selfWait?.claim_key && !normalizeOptionalKey(request.claim_key)
+          ? { ...request, claim_key: selfWait.claim_key }
+          : request
+      const outcome = pickInTx(effective, atMs, selfWait)
+      if (!allowMutate) {
+        return {
+          result: outcome.result,
+          notify: false,
+          supersededId: null as string | null,
+          clearedWaitId: null as string | null,
+          detachedChanged: false,
+          deletedDetached: false,
+        }
+      }
+
+      let result = outcome.result
+      let notify = outcome.claimed
+      let supersededId: string | null = null
+      let clearedWaitId: string | null = null
+      let detachedChanged = false
+      let deletedDetached = false
+
+      if (result.ok) {
+        if (selfWait) {
+          db.deleteWait(selfWait.id)
+          if (!result.existing_claim) db.recordWaitGrant(selfWait.size, selfWait.session_id, clockMs)
+          result = {
+            ...result,
+            wait_id: selfWait.id,
+            queued_wait_ms: Math.max(0, atMs - selfWait.enqueued_at_ms),
+          }
+          supersededId = selfWait.id
+          detachedChanged = selfWait.state === "detached"
+          deletedDetached = selfWait.state === "detached"
+          notify = true
+        } else if (ticket.kind === "replace_claim_key") {
+          const replaced = releaseReplacedClaimKeyInTx(ticket.row, clockMs)
+          clearedWaitId = replaced.clearedWaitId
+          deletedDetached = replaced.deletedDetached
+          detachedChanged = replaced.deletedDetached
+          notify = true
+        }
+      } else if (result.unsatisfiable && selfWait && selfWait.state === "detached") {
+        db.deleteWait(selfWait.id)
+        detachedChanged = true
+        deletedDetached = true
+        notify = true
+      }
+
+      return { result, notify, supersededId, clearedWaitId, detachedChanged, deletedDetached }
     })
 
     // Never notify from inside BEGIN IMMEDIATE: subscribers read the database.
-    if (claimed) emit()
-    return result
+    applyLocalWaitSideEffects(tx.supersededId, tx.clearedWaitId)
+    if (tx.detachedChanged) scheduleDetachedExpiry()
+    if (tx.notify) emit()
+    if (tx.deletedDetached && !stopped) drainWaitQueue()
+    return tx.result
   }
 
   /* ---------------------------------------------------------------------- */
   /* Fair FIFO waiting queue                                                */
   /* ---------------------------------------------------------------------- */
 
-  /**
-   * The last grant a session received for one box size. Fairness is per
-   * `(size, session)`, so a recent small grant never penalizes a session's
-   * large queue priority.
-   */
-  function lastGrantFor(size: BoxSize, sessionId: string | null): number {
-    if (!sessionId) return 0
-    return lastGrantedSeq.get(size + "\0" + sessionId) ?? 0
+  function scheduleDetachedExpiry(): void {
+    if (detachedTimer !== null) {
+      clearTimeout(detachedTimer)
+      detachedTimer = null
+    }
+    if (stopped) return
+    const nextMs = db.nextDetachedExpiryMs()
+    if (nextMs === null) return
+    const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, nextMs - now()))
+    const timer = setTimeout(() => {
+      detachedTimer = null
+      if (stopped) return
+      try {
+        drainWaitQueue()
+      } catch {
+        // The database may have been closed directly without calling stop().
+      }
+    }, delay)
+    ;(timer as { unref?: () => void }).unref?.()
+    detachedTimer = timer
   }
 
-  /** True while any unsettled waiter still needs a large box. */
-  function hasWaitingLargeRequest(atMs: number): boolean {
-    return waiters.some((w) => !w.settled && w.size === "large" && atMs < w.deadlineMs)
+  function recoverWaitQueue(): void {
+    db.recoverOrphanedWaits(brokerId, now(), reconnectGraceMs)
+    scheduleDetachedExpiry()
   }
 
-  /**
-   * Fair order: waiting large requests before small ones (a freed large box
-   * goes to waiting large work first), then the oldest per-size grant, then
-   * strict enqueue order (anonymous waiters are plain FIFO).
-   */
-  function fairOrder(): WaitQueueWaiter[] {
-    return [...waiters].sort((a, b) => {
-      const sizeA = a.size === "large" ? 0 : 1
-      const sizeB = b.size === "large" ? 0 : 1
-      if (sizeA !== sizeB) return sizeA - sizeB
-      const grantedA = lastGrantFor(a.size, a.sessionId)
-      const grantedB = lastGrantFor(b.size, b.sessionId)
-      if (grantedA !== grantedB) return grantedA - grantedB
-      return a.seq - b.seq
-    })
+  function fairOrderLocal(grants: ReadonlyMap<string, number>): WaitQueueWaiter[] {
+    return [...waiters].sort((a, b) =>
+      compareFairKey(
+        { size: a.size, lastGrant: lastGrantFrom(grants, a.size, a.sessionId), seq: a.seq },
+        { size: b.size, lastGrant: lastGrantFrom(grants, b.size, b.sessionId), seq: b.seq },
+      ),
+    )
   }
 
   function listWaitQueue(): readonly WaitQueueEntry[] {
     const atMs = now()
-    return fairOrder().map((waiter, index) => {
-      const sessionId = waiter.sessionId
-      return {
+    const rows = db.listWaits()
+    const items: Array<{
+      id: string
+      seq: number
+      sessionId: string | null
+      title: string
+      kind: string | null
+      size: BoxSize
+      isLong: boolean
+      mode: TaskMode
+      enqueuedAtMs: number
+      deadlineMs: number
+      box: string | null
+      claimKey: string | null
+      blockedReason: string | null
+      state: WaitState
+      reconnectUntilMs: number | null
+    }> = []
+    const localIds = new Set<string>()
+    for (const waiter of waiters) {
+      if (waiter.settled) continue
+      localIds.add(waiter.id)
+      items.push({
         id: waiter.id,
-        position: index + 1,
-        session_id: sessionId,
-        session_title: sessionId ? (sessionTitleCache.get(sessionId) ?? null) : null,
+        seq: waiter.seq,
+        sessionId: waiter.sessionId,
         title: waiter.request.title ?? "",
         kind: waiter.request.kind ?? null,
         size: waiter.size,
-        is_long: isLongTaskRequest(waiter.request),
+        isLong: isLongTaskRequest(waiter.request),
         mode: waiter.request.mode ?? "exclusive",
-        enqueued_at_ms: waiter.enqueuedAtMs,
-        waited_ms: Math.max(0, atMs - waiter.enqueuedAtMs),
-        deadline_ms: waiter.deadlineMs,
+        enqueuedAtMs: waiter.enqueuedAtMs,
+        deadlineMs: waiter.deadlineMs,
         box: waiter.request.box ?? null,
-        claim_key: waiter.request.claim_key ?? null,
-        blocked_reason: waiter.lastReason,
-      }
-    })
+        claimKey: normalizeOptionalKey(waiter.request.claim_key),
+        blockedReason: waiter.lastReason,
+        state: "attached",
+        reconnectUntilMs: null,
+      })
+    }
+    for (const row of rows) {
+      if (localIds.has(row.id) || !isWaitRowLive(row, atMs)) continue
+      items.push({
+        id: row.id,
+        seq: row.seq,
+        sessionId: row.session_id,
+        title: row.title,
+        kind: row.kind,
+        size: row.size,
+        isLong: row.is_long === 1,
+        mode: row.mode,
+        enqueuedAtMs: row.enqueued_at_ms,
+        deadlineMs: row.deadline_ms,
+        box: row.box_key,
+        claimKey: row.claim_key,
+        blockedReason: row.state === "detached" ? DETACHED_BLOCKED_REASON : row.blocked_reason,
+        state: row.state,
+        reconnectUntilMs: row.state === "detached" ? row.reconnect_until_ms : null,
+      })
+    }
+    if (items.length > 1) {
+      const grants = db.getWaitGrantMap()
+      items.sort((a, b) =>
+        compareFairKey(
+          { size: a.size, lastGrant: lastGrantFrom(grants, a.size, a.sessionId), seq: a.seq },
+          { size: b.size, lastGrant: lastGrantFrom(grants, b.size, b.sessionId), seq: b.seq },
+        ),
+      )
+    }
+    return items.map((item, index) => ({
+      id: item.id,
+      position: index + 1,
+      session_id: item.sessionId,
+      session_title: item.sessionId ? (sessionTitleCache.get(item.sessionId) ?? null) : null,
+      title: item.title,
+      kind: item.kind,
+      size: item.size,
+      is_long: item.isLong,
+      mode: item.mode,
+      enqueued_at_ms: item.enqueuedAtMs,
+      waited_ms: Math.max(0, atMs - item.enqueuedAtMs),
+      deadline_ms: item.deadlineMs,
+      box: item.box,
+      claim_key: item.claimKey,
+      blocked_reason: item.blockedReason,
+      state: item.state,
+      reconnect_until_ms: item.reconnectUntilMs,
+    }))
   }
 
-  function settleWaiter(waiter: WaitQueueWaiter, result: PickResult): void {
+  /** Settle only the in-memory caller; callers own the matching SQLite transition. */
+  function settleLocalWaiter(waiter: WaitQueueWaiter, result: PickResult): void {
     if (waiter.settled) return
     waiter.settled = true
     if (waiter.timer !== null) {
@@ -1701,14 +2267,10 @@ export function createBroker(
     waiter.resolve({ ...result, wait_id: waiter.id })
   }
 
-  function withdrawnResult(reason: string): PickResult {
-    return { ok: false, selected: null, task: null, reason, ranked: [], excluded: [] }
-  }
-
   /**
-   * Withdraw queued picks by wait id, by claim_key, or by owning session. A
-   * withdrawn waiter is removed from the queue at once and its caller gets
-   * `ok: false`; nothing it never held is released.
+   * Withdraw queued picks (attached or detached) by wait id, by claim_key, or
+   * by owning session. A withdrawn waiter is removed from the queue at once and
+   * any attached caller gets `ok: false`; nothing it never held is released.
    */
   function cancelWait(
     selector: { id?: string; claim_key?: string; session_id?: string },
@@ -1716,21 +2278,26 @@ export function createBroker(
   ): readonly WaitQueueEntry[] {
     const hasSelector = selector.id != null || selector.claim_key != null || selector.session_id != null
     if (!hasSelector) return []
-    const listed = new Map(listWaitQueue().map((entry) => [entry.id, entry]))
-    const withdrawn: WaitQueueEntry[] = []
+    const listed = listWaitQueue()
+    const deletedIds = new Set(db.deleteWaitsMatching(selector))
+    const withdrawnIds = new Set<string>(deletedIds)
     for (const waiter of [...waiters]) {
       if (waiter.settled) continue
-      if (selector.id != null && waiter.id !== selector.id) continue
-      if (selector.claim_key != null && waiter.request.claim_key !== selector.claim_key) continue
-      if (selector.session_id != null && waiter.sessionId !== selector.session_id) continue
-      const entry = listed.get(waiter.id)
-      settleWaiter(waiter, withdrawnResult(reason))
-      if (entry) withdrawn.push(entry)
+      const matches =
+        deletedIds.has(waiter.id) ||
+        ((selector.id == null || waiter.id === selector.id) &&
+          (selector.claim_key == null || normalizeOptionalKey(waiter.request.claim_key) === selector.claim_key) &&
+          (selector.session_id == null || waiter.sessionId === selector.session_id))
+      if (!matches) continue
+      withdrawnIds.add(waiter.id)
+      settleLocalWaiter(waiter, withdrawnResult(reason))
     }
-    if (withdrawn.length > 0) {
-      emit()
-      // A withdrawn large waiter no longer holds large boxes back from small work.
-      drainWaitQueue()
+    const withdrawn = listed.filter((entry) => withdrawnIds.has(entry.id))
+    if (withdrawn.length > 0 || deletedIds.size > 0) {
+      scheduleDetachedExpiry()
+      if (withdrawn.length > 0) emit()
+      // A withdrawn large or detached waiter no longer holds boxes back.
+      if (!stopped) drainWaitQueue()
     }
     return withdrawn
   }
@@ -1763,55 +2330,138 @@ export function createBroker(
   }
 
   /**
-   * Expire overdue waiters, then grant boxes in fair order. A waiter that
-   * cannot take the current capacity (a long task over the reserve) is skipped
-   * so a short task behind it can still go: no head-of-line blocking.
+   * Expire overdue attached and detached tickets, then grant boxes to live
+   * attached callers in fair order. Detached tickets are never granted here;
+   * `pickInTx` holds a matching box for them until they reconnect or expire.
+   * A waiter that cannot take the current capacity is skipped (no HOL blocking).
    */
   function drainWaitQueue(): void {
-    if (waiters.length === 0) return
-    const atMs = now()
-    for (const waiter of [...waiters]) {
-      if (atMs >= waiter.deadlineMs) {
-        settleWaiter(waiter, {
-          ok: false,
-          selected: null,
-          task: null,
-          reason: "queue wait timed out after " + (atMs - waiter.enqueuedAtMs) + "ms",
-          ranked: [],
-          excluded: [],
-        })
-      }
+    if (stopped) return
+    if (draining) {
+      drainRequested = true
+      return
     }
+    for (;;) {
+      draining = true
+      drainRequested = false
+      let changed = false
+      try {
+        const atMs = now()
+        // Check local deadlines before pruning SQLite so expired callers always
+        // report a timeout rather than a missing-row withdrawal.
+        for (const waiter of [...waiters]) {
+          if (waiter.settled) continue
+          if (atMs >= waiter.deadlineMs) {
+            db.deleteWaitIfOwned(waiter.id, brokerId)
+            settleLocalWaiter(
+              waiter,
+              withdrawnResult("queue wait timed out after " + (atMs - waiter.enqueuedAtMs) + "ms"),
+            )
+            changed = true
+          } else if (waiter.signal?.aborted) {
+            db.deleteWaitIfOwned(waiter.id, brokerId, true)
+            settleLocalWaiter(waiter, withdrawnResult("queue wait aborted"))
+            changed = true
+          }
+        }
+        if (db.pruneExpiredWaits(atMs) > 0) changed = true
 
-    let granted = true
-    while (granted && waiters.length > 0) {
-      granted = false
-      for (const waiter of fairOrder()) {
-        if (waiter.settled) continue
-        let result: PickResult
-        try {
-          result = pick(waiter.request)
-        } catch (error) {
-          // One waiter's failed pick must never stall the waiters behind it.
-          waiter.lastReason = "pick failed: " + errorMessage(error)
-          continue
+        let granted = true
+        while (granted && !stopped && waiters.length > 0) {
+          granted = false
+          const grants = db.getWaitGrantMap()
+          for (const waiter of fairOrderLocal(grants)) {
+            if (stopped) break
+            if (waiter.settled) continue
+            const stepNow = now()
+            if (stepNow >= waiter.deadlineMs) {
+              db.deleteWaitIfOwned(waiter.id, brokerId)
+              settleLocalWaiter(
+                waiter,
+                withdrawnResult("queue wait timed out after " + (stepNow - waiter.enqueuedAtMs) + "ms"),
+              )
+              changed = true
+              continue
+            }
+            if (waiter.signal?.aborted) {
+              db.deleteWaitIfOwned(waiter.id, brokerId, true)
+              settleLocalWaiter(waiter, withdrawnResult("queue wait aborted"))
+              changed = true
+              continue
+            }
+
+            type StepOutcome =
+              | { kind: "gone" }
+              | { kind: "lost_ownership"; retryUntil: number | null }
+              | { kind: "blocked"; reason: string }
+              | { kind: "granted"; result: PickResult }
+
+            let step: StepOutcome
+            try {
+              step = db.withImmediateTransaction<StepOutcome>(() => {
+                const row = db.getWait(waiter.id)
+                if (!row) return { kind: "gone" }
+                if (row.state !== "attached" || row.owner_broker !== brokerId) {
+                  const retryUntil =
+                    row.state === "detached" && isWaitRowLive(row, stepNow)
+                      ? (row.reconnect_until_ms ?? row.deadline_ms)
+                      : null
+                  return { kind: "lost_ownership", retryUntil }
+                }
+                const outcome = pickInTx(waiter.request, waiter.request.now_ms ?? stepNow, row)
+                if (!outcome.result.ok) {
+                  if (row.blocked_reason !== outcome.result.reason) {
+                    db.setWaitBlockedReason(row.id, outcome.result.reason, stepNow)
+                  }
+                  return { kind: "blocked", reason: outcome.result.reason }
+                }
+                db.deleteWait(row.id)
+                if (!outcome.result.existing_claim) {
+                  db.recordWaitGrant(row.size, row.session_id, stepNow)
+                }
+                return { kind: "granted", result: outcome.result }
+              })
+            } catch (error) {
+              // One waiter's failed pick must never stall the waiters behind it.
+              waiter.lastReason = "pick failed: " + errorMessage(error)
+              continue
+            }
+
+            if (step.kind === "gone") {
+              settleLocalWaiter(waiter, withdrawnResult("queue wait withdrawn"))
+              changed = true
+              continue
+            }
+            if (step.kind === "lost_ownership") {
+              settleLocalWaiter(waiter, stoppedResult(step.retryUntil))
+              changed = true
+              continue
+            }
+            if (step.kind === "blocked") {
+              waiter.lastReason = step.reason
+              continue
+            }
+            settleLocalWaiter(waiter, {
+              ...step.result,
+              queued_wait_ms: Math.max(0, now() - waiter.enqueuedAtMs),
+            })
+            changed = true
+            granted = true
+            break
+          }
         }
-        if (!result.ok) {
-          waiter.lastReason = result.reason
-          continue
-        }
-        settleWaiter(waiter, { ...result, queued_wait_ms: Math.max(0, now() - waiter.enqueuedAtMs) })
-        grantSeq += 1
-        if (waiter.sessionId) lastGrantedSeq.set(waiter.size + "\0" + waiter.sessionId, grantSeq)
-        granted = true
-        break
+        if (!stopped) scheduleDetachedExpiry()
+      } finally {
+        draining = false
       }
+      if (changed && !stopped) emit()
+      if (!drainRequested || stopped) break
     }
   }
 
   /**
-   * Pick now, or wait in the fair queue. The immediate `pick()` stays
-   * synchronous for existing callers; only a real refusal enqueues.
+   * Pick now, or wait in the durable fair queue. Immediate placement and
+   * ticket creation/re-attachment happen in one `BEGIN IMMEDIATE` transaction.
    */
   function pickOrWait(
     request: PickRequest,
@@ -1819,54 +2469,262 @@ export function createBroker(
   ): Promise<PickResult> {
     // A caller that already went away must not be handed a lease it cannot use.
     if (options.signal?.aborted) return Promise.resolve(withdrawnResult("queue wait aborted"))
-    const immediate = pick(request)
-    // An unsatisfiable pinned request can never be granted by waiting: never
-    // enqueue it (it would hold a queue slot until its deadline for nothing).
-    if (immediate.ok || immediate.unsatisfiable || request.dry_run) return Promise.resolve(immediate)
+    if (stopped) return Promise.resolve(stoppedResult(null))
+    if (request.dry_run) return Promise.resolve(pick(request))
 
     const waitMs = Math.min(
       MAX_QUEUE_WAIT_MS,
       Math.max(0, Math.floor(request.queue_wait_ms ?? (request.queue ? DEFAULT_QUEUE_WAIT_MS : 0))),
     )
-    if (waitMs <= 0) return Promise.resolve(immediate)
+    if (waitMs <= 0) return Promise.resolve(pick(request))
 
-    const enqueuedAtMs = now()
+    flushExpiredDetachedBeforePick()
+    const atMs = now()
+    const rankAtMs = request.now_ms ?? atMs
+
+    type EnqueueTx =
+      | {
+          kind: "done"
+          result: PickResult
+          notify: boolean
+          supersededId: string | null
+          clearedWaitId: string | null
+          detachedChanged: boolean
+          deletedDetached: boolean
+        }
+      | {
+          kind: "queued"
+          row: WaitRow
+          effective: PickRequest
+          supersededId: string | null
+          clearedWaitId: string | null
+          detachedChanged: boolean
+          deletedDetached: boolean
+        }
+
+    const tx = db.withImmediateTransaction<EnqueueTx>(() => {
+      const prunedDetached = db.pruneExpiredDetachedWaits(atMs) > 0
+      const existing = existingLiveClaimInTx(request)
+      if (existing) {
+        const cleaned = removeSatisfiedClaimWaitInTx(request, existing.box)
+        return {
+          kind: "done",
+          result: existing,
+          notify: cleaned.removedId !== null || prunedDetached,
+          supersededId: cleaned.removedId,
+          clearedWaitId: null,
+          detachedChanged: cleaned.deletedDetached || prunedDetached,
+          deletedDetached: cleaned.deletedDetached || prunedDetached,
+        }
+      }
+
+      const ticket = resolveWaitTicketInTx(request, atMs, true)
+      if (ticket.kind === "reject") {
+        return {
+          kind: "done",
+          result: ticket.result,
+          notify: prunedDetached,
+          supersededId: null,
+          clearedWaitId: null,
+          detachedChanged: prunedDetached,
+          deletedDetached: prunedDetached,
+        }
+      }
+
+      const selfWait = ticket.kind === "resume" ? ticket.row : null
+      const effective =
+        selfWait?.claim_key && !normalizeOptionalKey(request.claim_key)
+          ? { ...request, claim_key: selfWait.claim_key }
+          : request
+      const outcome = pickInTx(effective, rankAtMs, selfWait)
+
+      if (outcome.result.ok) {
+        if (selfWait) {
+          db.deleteWait(selfWait.id)
+          if (!outcome.result.existing_claim) db.recordWaitGrant(selfWait.size, selfWait.session_id, atMs)
+          return {
+            kind: "done",
+            result: {
+              ...outcome.result,
+              wait_id: selfWait.id,
+              queued_wait_ms: Math.max(0, atMs - selfWait.enqueued_at_ms),
+            },
+            notify: true,
+            supersededId: selfWait.id,
+            clearedWaitId: null,
+            detachedChanged: selfWait.state === "detached" || prunedDetached,
+            deletedDetached: selfWait.state === "detached" || prunedDetached,
+          }
+        }
+        const replaced =
+          ticket.kind === "replace_claim_key"
+            ? releaseReplacedClaimKeyInTx(ticket.row, atMs)
+            : { deletedDetached: false, clearedWaitId: null }
+        return {
+          kind: "done",
+          result: outcome.result,
+          notify: outcome.claimed || replaced.deletedDetached || replaced.clearedWaitId !== null || prunedDetached,
+          supersededId: null,
+          clearedWaitId: replaced.clearedWaitId,
+          detachedChanged: replaced.deletedDetached || prunedDetached,
+          deletedDetached: replaced.deletedDetached || prunedDetached,
+        }
+      }
+
+      // An unsatisfiable pinned request can never be granted by waiting: never
+      // enqueue it (it would hold a queue slot until its deadline for nothing).
+      if (outcome.result.unsatisfiable) {
+        let removedDetached = false
+        if (selfWait && selfWait.state === "detached") {
+          db.deleteWait(selfWait.id)
+          removedDetached = true
+        }
+        return {
+          kind: "done",
+          result: outcome.result,
+          notify: removedDetached || prunedDetached,
+          supersededId: null,
+          clearedWaitId: null,
+          detachedChanged: removedDetached || prunedDetached,
+          deletedDetached: removedDetached || prunedDetached,
+        }
+      }
+
+      if (selfWait) {
+        // Never extend a resumed ticket past its original deadline; a shorter
+        // retry waitMs caps how long this call waits.
+        const deadlineMs = Math.min(selfWait.deadline_ms, atMs + waitMs)
+        const row = db.attachWait({
+          id: selfWait.id,
+          ownerBroker: brokerId,
+          deadlineMs,
+          title: effective.title ?? "",
+          kind: effective.kind ?? null,
+          requestJson: serializeWaitRequest(effective),
+          blockedReason: outcome.result.reason,
+          nowMs: atMs,
+        })
+        if (!row) {
+          return {
+            kind: "done",
+            result: withdrawnResult("queue wait " + selfWait.id + " is no longer active", selfWait.id),
+            notify: prunedDetached,
+            supersededId: null,
+            clearedWaitId: null,
+            detachedChanged: prunedDetached,
+            deletedDetached: prunedDetached,
+          }
+        }
+        return {
+          kind: "queued",
+          row,
+          effective,
+          supersededId: selfWait.id,
+          clearedWaitId: null,
+          detachedChanged: selfWait.state === "detached" || prunedDetached,
+          deletedDetached: prunedDetached,
+        }
+      }
+
+      const replaced =
+        ticket.kind === "replace_claim_key"
+          ? releaseReplacedClaimKeyInTx(ticket.row, atMs)
+          : { deletedDetached: false, clearedWaitId: null }
+      const row = db.insertWait({
+        id: nextId("wait"),
+        claimKey: normalizeOptionalKey(effective.claim_key),
+        sessionId: effective.caller_session ?? null,
+        size: resolveRequestSize(effective),
+        mode: effective.mode ?? "exclusive",
+        isLong: isLongTaskRequest(effective),
+        boxKey: effective.box ?? null,
+        title: effective.title ?? "",
+        kind: effective.kind ?? null,
+        requestJson: serializeWaitRequest(effective),
+        enqueuedAtMs: atMs,
+        deadlineMs: atMs + waitMs,
+        ownerBroker: brokerId,
+        blockedReason: outcome.result.reason,
+      })
+      return {
+        kind: "queued",
+        row,
+        effective,
+        supersededId: null,
+        clearedWaitId: replaced.clearedWaitId,
+        detachedChanged: replaced.deletedDetached || prunedDetached,
+        deletedDetached: replaced.deletedDetached || prunedDetached,
+      }
+    })
+
+    applyLocalWaitSideEffects(tx.supersededId, tx.clearedWaitId)
+
+    if (tx.kind === "done") {
+      if (tx.detachedChanged) scheduleDetachedExpiry()
+      if (tx.notify) emit()
+      if (tx.deletedDetached && !stopped) drainWaitQueue()
+      return Promise.resolve(tx.result)
+    }
+
+    const row = tx.row
+    const signal = options.signal
     const waited = new Promise<PickResult>((resolve) => {
       const waiter: WaitQueueWaiter = {
-        id: nextId("wait"),
-        seq: ++waitSeq,
-        request,
-        size: resolveRequestSize(request),
-        sessionId: request.caller_session ?? null,
-        enqueuedAtMs,
-        deadlineMs: enqueuedAtMs + waitMs,
+        id: row.id,
+        seq: row.seq,
+        request: tx.effective,
+        size: row.size,
+        sessionId: row.session_id,
+        enqueuedAtMs: row.enqueued_at_ms,
+        deadlineMs: row.deadline_ms,
+        signal,
         timer: null,
         settled: false,
         resolve,
-        lastReason: immediate.reason,
+        lastReason: row.blocked_reason,
         detach: null,
       }
       waiters.push(waiter)
 
       // The timer is only a hint: drainWaitQueue() also checks the virtual clock
       // so tests with a fake now() stay deterministic with no real timer firing.
-      const timer = setTimeout(() => drainWaitQueue(), waitMs)
+      const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, row.deadline_ms - atMs))
+      const timer = setTimeout(() => {
+        if (stopped) return
+        try {
+          drainWaitQueue()
+        } catch {
+          // The database may have been closed directly without calling stop().
+        }
+      }, delay)
       ;(timer as { unref?: () => void }).unref?.()
       waiter.timer = timer
 
       // The waiter lives exactly as long as its caller: an aborted tool call
       // (cancelled Code Mode job, stopped agent, dropped RPC) leaves the queue.
-      const signal = options.signal
       if (signal) {
         const abort = (): void => {
           if (waiter.settled) return
-          settleWaiter(waiter, withdrawnResult("queue wait aborted"))
+          try {
+            db.deleteWaitIfOwned(waiter.id, brokerId, true)
+          } catch {
+            // The database may have been closed directly; still settle the caller.
+          }
+          settleLocalWaiter(waiter, withdrawnResult("queue wait aborted"))
           emit()
-          drainWaitQueue()
+          if (!stopped) {
+            try {
+              drainWaitQueue()
+            } catch {
+              // Ignore closed database on teardown.
+            }
+          }
         }
         signal.addEventListener("abort", abort, { once: true })
         waiter.detach = () => signal.removeEventListener("abort", abort)
       }
+
+      if (tx.detachedChanged) scheduleDetachedExpiry()
 
       try {
         options.onEnqueue?.(waiter.id)
@@ -1874,17 +2732,15 @@ export function createBroker(
         // An observer must never break the wait.
       }
 
-      // Capacity may have appeared between the first pick and enqueueing.
-      drainWaitQueue()
+      if (tx.deletedDetached && !stopped) drainWaitQueue()
     })
-    const signal = options.signal
     if (!signal) return waited
     return waited.then((result) => {
       // Granted, but the caller went away before it could see the lease: hand
       // the box straight back rather than orphaning it until the grace ends.
       if (!signal.aborted || !result.ok || !result.task || result.existing_claim) return result
       release(result.task.id, { status: "cancelled", error: "queue wait aborted after grant" })
-      return { ...withdrawnResult("queue wait aborted"), wait_id: result.wait_id }
+      return withdrawnResult("queue wait aborted", result.wait_id)
     })
   }
 
@@ -2439,7 +3295,18 @@ export function createBroker(
     reason: string,
     fields: Pick<
       RunResult,
-      "box" | "task_id" | "shell_id" | "workdir" | "status" | "exited" | "lease_released" | "selected" | "unsatisfiable"
+      | "box"
+      | "task_id"
+      | "shell_id"
+      | "workdir"
+      | "status"
+      | "exited"
+      | "lease_released"
+      | "selected"
+      | "unsatisfiable"
+      | "wait_id"
+      | "retryable"
+      | "retry_until_ms"
     >,
   ): RunResult {
     return {
@@ -2589,6 +3456,9 @@ export function createBroker(
         lease_released: false,
         selected: null,
         ...(picked.unsatisfiable === true ? { unsatisfiable: true } : {}),
+        ...(picked.wait_id !== undefined ? { wait_id: picked.wait_id } : {}),
+        ...(picked.retryable === true ? { retryable: true } : {}),
+        ...(picked.retry_until_ms !== undefined ? { retry_until_ms: picked.retry_until_ms } : {}),
       })
     }
 
@@ -3130,9 +4000,13 @@ export function createBroker(
 
   function start(): void {
     if (started) return
+    const wasStopped = stopped
     started = true
     stopped = false
     startedAtMs = now()
+    if (wasStopped) {
+      recoverWaitQueue()
+    }
 
     const boxesFile = opts.boxesFile ?? DEFAULT_BOXES_FILE
     if (opts.boxesFile !== undefined || existsSync(boxesFile)) {
@@ -3181,18 +4055,26 @@ export function createBroker(
     started = false
     for (const timer of timers) clearInterval(timer)
     timers.length = 0
-    // Nobody will drain the queue after this: answer every waiter cleanly.
+    if (detachedTimer !== null) {
+      clearTimeout(detachedTimer)
+      detachedTimer = null
+    }
+    // Detach this broker's live tickets into SQLite for a bounded reconnect
+    // window, then answer every in-memory caller cleanly (never granting).
+    let surviving = new Map<string, number>()
+    try {
+      surviving = db.detachBrokerWaits(brokerId, now(), reconnectGraceMs)
+    } catch {
+      // The database may already be closed; callers still settle (not retryable).
+    }
     for (const waiter of [...waiters]) {
-      settleWaiter(waiter, {
-        ok: false,
-        selected: null,
-        task: null,
-        reason: "broker stopped",
-        ranked: [],
-        excluded: [],
-      })
+      settleLocalWaiter(waiter, stoppedResult(surviving.get(waiter.id)))
     }
   }
+
+  // Fence out any tickets left attached by a prior or crashed broker and arm
+  // the bounded expiry timer even when callers use `poll: false` without start().
+  recoverWaitQueue()
 
   return {
     db,
@@ -3299,9 +4181,97 @@ function installSharedEntry(
  * (a newer Location disposed and closed it) an active holder lazily revives a
  * fresh generation instead of being stranded with a dead poller.
  */
-function createLiveBrokerProxy(current: () => FleetBroker): FleetBroker {
+function createLiveBrokerProxy(
+  current: () => FleetBroker,
+  replacement?: (previous: FleetBroker) => FleetBroker | null,
+): FleetBroker {
+  const cancelDetachedOnAbort = (broker: FleetBroker, waitId: string): void => {
+    try {
+      broker.cancelWait({ id: waitId }, "queue wait aborted")
+    } catch {
+      // Best effort: the detached ticket still expires at retry_until_ms.
+    }
+  }
+
+  const forwardPickOrWait = async (
+    request: PickRequest,
+    opts?: { signal?: AbortSignal; onEnqueue?: (waitId: string) => void },
+  ): Promise<PickResult> => {
+    let target = current()
+    let nextRequest = request
+    let reportedWaitId: string | null = null
+    const wrappedOpts = opts?.onEnqueue
+      ? {
+          ...opts,
+          onEnqueue: (waitId: string) => {
+            if (reportedWaitId === waitId) return
+            reportedWaitId = waitId
+            opts.onEnqueue?.(waitId)
+          },
+        }
+      : opts
+    for (let attempt = 0; ; attempt++) {
+      const result = await target.pickOrWait(nextRequest, wrappedOpts)
+      if (!replacement || result.ok || !result.retryable || !result.wait_id || attempt >= MAX_PROXY_REATTACHES) {
+        return result
+      }
+      const next = replacement(target)
+      if (!next) return result
+      if (opts?.signal?.aborted) {
+        cancelDetachedOnAbort(next, result.wait_id)
+        return withdrawnResult("queue wait aborted", result.wait_id)
+      }
+      target = next
+      nextRequest = { ...nextRequest, wait_id: result.wait_id }
+    }
+  }
+
+  const forwardRun = async (request: RunRequest, opts?: { signal?: AbortSignal }): Promise<RunResult> => {
+    let target = current()
+    let nextRequest = request
+    for (let attempt = 0; ; attempt++) {
+      const result = await target.run(nextRequest, opts)
+      // Re-attach only when the wait stopped before claiming a lease or starting a shell.
+      if (
+        !replacement ||
+        result.ok ||
+        !result.retryable ||
+        !result.wait_id ||
+        result.task_id !== null ||
+        result.shell_id !== null ||
+        attempt >= MAX_PROXY_REATTACHES
+      ) {
+        return result
+      }
+      const next = replacement(target)
+      if (!next) return result
+      if (opts?.signal?.aborted) {
+        cancelDetachedOnAbort(next, result.wait_id)
+        return {
+          ok: false,
+          box: null,
+          task_id: null,
+          shell_id: null,
+          workdir: null,
+          status: null,
+          exited: false,
+          exit_code: null,
+          output_tail: null,
+          lease_released: false,
+          selected: null,
+          reason: "queue wait aborted",
+          wait_id: result.wait_id,
+        }
+      }
+      target = next
+      nextRequest = { ...nextRequest, wait_id: result.wait_id }
+    }
+  }
+
   return new Proxy({} as FleetBroker, {
     get(_target, property) {
+      if (replacement && property === "pickOrWait") return forwardPickOrWait
+      if (replacement && property === "run") return forwardRun
       const broker = current()
       const value = Reflect.get(broker as object, property, broker)
       // Bind methods to the real broker so `this` never points at the proxy.
@@ -3402,7 +4372,17 @@ export function getSharedBroker(opts?: PluginOptions): { broker: FleetBroker; re
     return revived.broker
   }
 
-  const broker = entry.proxy ?? (entry.proxy = createLiveBrokerProxy(currentBroker))
+  const replacementBroker = (previous: FleetBroker): FleetBroker | null => {
+    // When the last holder closed (e.g. single-Location reload, disable, or
+    // shutdown), do not revive; return the retryable result so callers never hang.
+    if (holders.size === 0) return null
+    const current = registry.get(key)
+    if (current && current.broker === previous) return null
+    const next = currentBroker()
+    return next === previous ? null : next
+  }
+
+  const broker = entry.proxy ?? (entry.proxy = createLiveBrokerProxy(currentBroker, replacementBroker))
   return {
     broker,
     releaseRef(): void {

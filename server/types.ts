@@ -58,6 +58,16 @@ export const LONG_TASK_KINDS = new Set(["hunt", "long", "campaign", "fuzz", "soa
 export const DEFAULT_QUEUE_WAIT_MS = 300_000
 /** Upper bound for a queued pick/run wait (30 minutes). */
 export const MAX_QUEUE_WAIT_MS = 1_800_000
+/** Default window a detached queue ticket keeps its position after a broker stop or reload (30 seconds). */
+export const DEFAULT_QUEUE_RECONNECT_GRACE_MS = 30_000
+/** Upper bound for the detached queue ticket reconnect window (5 minutes). */
+export const MAX_QUEUE_RECONNECT_GRACE_MS = 300_000
+/** Maximum number of detached queue tickets retained in SQLite at once (earliest seq wins). */
+export const MAX_DETACHED_WAITS = 500
+/** Maximum number of per-(size, session) fairness grant rows retained in SQLite. */
+export const MAX_WAIT_GRANT_ROWS = 1_000
+/** Retention window for per-(size, session) fairness grant history (7 days). */
+export const WAIT_GRANT_RETENTION_MS = TASK_RETENTION_MS
 /** Minimum free disk required for Tier 1 admissible status (5 GiB). */
 export const MIN_DISK_FREE_BYTES = 5 * 1024 * 1024 * 1024
 /** Default reserve RAM headroom kept free on a box (15% of total, min 1.5 GiB). */
@@ -84,6 +94,30 @@ export type BoxState = "active" | "draining" | "disabled" | "retired"
 export type Pressure = "normal" | "warning" | "critical"
 export type TaskMode = "exclusive" | "readonly"
 export type TaskStatus = "claimed" | "running" | "done" | "failed" | "cancelled" | "expired"
+export type WaitState = "attached" | "detached"
+
+/** One durable wait-queue ticket stored in `_fleet_wait`. */
+export interface WaitRow {
+  readonly id: string
+  readonly seq: number
+  readonly claim_key: string | null
+  readonly session_id: string | null
+  readonly size: BoxSize
+  readonly mode: TaskMode
+  readonly is_long: number // 0 or 1
+  readonly box_key: string | null
+  readonly title: string
+  readonly kind: string | null
+  readonly request_json: string
+  readonly enqueued_at_ms: number
+  readonly deadline_ms: number
+  readonly state: WaitState
+  readonly owner_broker: string | null
+  readonly detached_at_ms: number | null
+  readonly reconnect_until_ms: number | null
+  readonly blocked_reason: string | null
+  readonly updated_at_ms: number
+}
 
 export interface BoxRow {
   readonly id: number
@@ -337,6 +371,8 @@ export interface PickRequest {
   readonly queue?: boolean
   /** Queue wait in milliseconds (default `DEFAULT_QUEUE_WAIT_MS` when `queue` is set, capped at `MAX_QUEUE_WAIT_MS`). */
   readonly queue_wait_ms?: number
+  /** Resume an existing queued wait ticket (e.g. after a broker reload); fails instead of enqueueing fresh if inactive. */
+  readonly wait_id?: string
 }
 
 /**
@@ -450,6 +486,12 @@ export interface RunResult {
   readonly unsatisfiable?: boolean
   /** Time spent in the fair waiting queue before this run got its box. */
   readonly queued_wait_ms?: number
+  /** The wait id this run held in the fair queue (resume after reload or withdraw with `boxes.cancel_wait`). */
+  readonly wait_id?: string
+  /** True when a queued wait ended on broker stop/reload before claiming a box and its ticket is held for retry. */
+  readonly retryable?: boolean
+  /** Epoch ms until which a detached queue ticket keeps its position for retry. */
+  readonly retry_until_ms?: number
 }
 
 export interface PickResult {
@@ -474,8 +516,12 @@ export interface PickResult {
   readonly unsatisfiable?: boolean
   /** Time spent in the fair waiting queue before this pick got its box. */
   readonly queued_wait_ms?: number
-  /** The wait id this pick held in the fair queue (withdraw it with `boxes.cancel_wait`). */
+  /** The wait id this pick held in the fair queue (resume after reload or withdraw with `boxes.cancel_wait`). */
   readonly wait_id?: string
+  /** True when a queued wait ended on broker stop/reload before claiming a box and its ticket is held for retry. */
+  readonly retryable?: boolean
+  /** Epoch ms until which a detached queue ticket keeps its position for retry. */
+  readonly retry_until_ms?: number
 }
 
 /** One waiter in the broker's fair FIFO queue, shaped for snapshots and `listWaitQueue()`. */
@@ -498,6 +544,10 @@ export interface WaitQueueEntry {
   readonly claim_key: string | null
   /** Why the last grant attempt refused this waiter, e.g. its pinned box is busy. */
   readonly blocked_reason: string | null
+  /** Whether a live caller is attached, or the ticket is detached awaiting retry after a reload. */
+  readonly state?: WaitState
+  /** Epoch ms when a detached ticket expires if not resumed; null while attached. */
+  readonly reconnect_until_ms?: number | null
 }
 
 /** A task's owner, in the flat shape `boxes.list` reports per box. */
@@ -705,6 +755,8 @@ export interface PluginOptions {
   readonly poll?: boolean
   /** Free workers kept for short work (default `DEFAULT_RESERVED_FREE_BOXES`, env `OPENCODE_BOXES_RESERVED_FREE`). */
   readonly reservedFreeBoxes?: number
+  /** How long a detached queue ticket keeps its position after a broker stop/reload (default 30000 ms, max 300000 ms). */
+  readonly queueReconnectGraceMs?: number
 }
 
 export interface CleanRequest {

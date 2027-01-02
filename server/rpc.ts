@@ -131,6 +131,12 @@ export const BoxesRpc = {
             type: "number",
             description: "Alias for queue_wait_ms on pick (boxes.run uses wait_ms for the command-exit wait).",
           },
+          wait_id: {
+            type: "string",
+            description:
+              "Resume an existing wait ticket (from a retryable broker-stopped result) with the same placement " +
+              "parameters; fails without claiming or enqueueing fresh if the ticket is no longer active.",
+          },
         },
         additionalProperties: false,
       },
@@ -194,6 +200,12 @@ export const BoxesRpc = {
           queue_wait_ms: {
             type: "number",
             description: "Queue wait in ms (default 300000 with queue, max 1800000).",
+          },
+          wait_id: {
+            type: "string",
+            description:
+              "Resume an existing wait ticket (from a retryable broker-stopped result) with the same placement " +
+              "parameters; fails without claiming or enqueueing fresh if the ticket is no longer active.",
           },
         },
         required: ["command"],

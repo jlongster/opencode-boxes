@@ -2215,11 +2215,12 @@ function buildSnapshot(app: FleetApp): FleetSnap {
   // in strictly numbered fair order.
   const waitQueueViolations: string[] = [...app.waitQueueViolations];
   const queue = ownerSnap.wait_queue ?? [];
+  const attachedQueue = queue.filter((entry) => entry.state !== "detached");
   const unresolvedWaiters = [...app.queuedWaiters.values()].filter(
     (waiter) => waiter.resolved === undefined && !waiter.held,
   );
-  if (queue.length !== unresolvedWaiters.length) {
-    waitQueueViolations.push(`snapshot wait_queue ${queue.length} != model ${unresolvedWaiters.length}`);
+  if (attachedQueue.length !== unresolvedWaiters.length) {
+    waitQueueViolations.push(`snapshot wait_queue ${attachedQueue.length} != model ${unresolvedWaiters.length}`);
   }
   const queuePositions = queue.map((entry) => entry.position);
   for (let i = 0; i < queuePositions.length; i++) {
@@ -4342,10 +4343,18 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
         return { ok: true };
       }
       case "AdvanceClock": {
+        const detachedBefore = app.broker.listWaitQueue().filter((entry) => entry.state === "detached").length;
         app.nowMs += action.ms;
         // Only Reap may expire a claim: expiring here, without looking for a
         // live process, is exactly the worker-8 clobber the reaper prevents.
         app.broker.db.pruneTelemetry(app.nowMs);
+        if (detachedBefore > 0) {
+          const detachedAfter = app.broker.listWaitQueue().filter((entry) => entry.state === "detached").length;
+          if (detachedAfter < detachedBefore) {
+            app.broker.drainWaitQueue();
+            await drainMicrotasks();
+          }
+        }
         return { ok: true, note: `now=${app.nowMs}` };
       }
       case "CheckPollerHealth": {
@@ -4386,11 +4395,9 @@ async function execAction(app: FleetApp, action: FleetAction): Promise<{ ok: boo
         }
         app.pending.clear();
         app.broker.stop();
-        // broker.stop() settles every in-memory waiter cleanly; the model's
-        // queue (and its fair-grant epochs) start fresh with the new broker.
+        // broker.stop() settles every in-memory caller cleanly and detaches
+        // its durable ticket; per-size fair-grant epochs persist in SQLite.
         app.queuedWaiters.clear();
-        app.modelLastGranted.clear();
-        app.queueGrantSeq = 0;
         app.crossSizeArmed = null;
         app.broker.db.close();
         await drainMicrotasks();

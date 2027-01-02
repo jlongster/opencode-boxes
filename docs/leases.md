@@ -110,10 +110,41 @@ Instead of polling until a box frees up, a caller can wait in a queue that is dr
   `cleanExpiredBox()` (right after it clears `needs_clean`), `setState("active")`, `register()`, the end of a
   `reapTasks()` pass, and `refresh()` after the Tier A probes land.
 - **Timeouts and shutdown:** a waiter that reaches its deadline resolves `ok: false` with
-  `queue wait timed out after <ms>ms`; `broker.stop()` resolves every remaining waiter with `broker stopped`.
+  `queue wait timed out after <ms>ms`; `broker.stop()` resolves every remaining waiter with `broker stopped`
+  and detaches its durable ticket in SQLite (`retryable: true`, `wait_id`, `retry_until_ms`) when retained.
   A grant returns the normal pick result plus `queued_wait_ms`, the time spent waiting.
+- **Durable tickets across reload and restart:** active tickets (`_fleet_wait`), monotonic enqueue/grant counters
+  (`_fleet_meta`), and per-`(size, session)` last-grant epochs (`_fleet_wait_grant`) live in SQLite. Only
+  placement/display fields are stored in `request_json` (never `boxes.run`'s `command`). Granting a queued
+  waiter claims the task, deletes the ticket, and updates `_fleet_wait_grant` inside one `BEGIN IMMEDIATE`
+  transaction, fenced by the owning broker id so a superseded broker cannot grant.
+  - **No ghost grants:** on `broker.stop()` (or on boot when a prior broker crashed without stopping), tickets
+    transition to `detached` with `reconnect_until_ms = min(deadline_ms, now + queueReconnectGraceMs)`
+    (default `DEFAULT_QUEUE_RECONNECT_GRACE_MS = 30 s`, max `300 s`, `0` disables retention). Repeated
+    reloads never extend an already-detached ticket. A detached ticket is never granted a lease; instead, an
+    exclusive detached ticket temporarily holds one matching eligible box against callers strictly behind it
+    in fair order (no head-of-line blocking for short, `readonly`, other-size, or differently pinned work)
+    until it is resumed, withdrawn, or expires.
+  - **Safe retry:** when a shared broker is swapped while another Location still holds a reference, the live
+    proxy re-attaches in-flight `pickOrWait` and pre-claim `run` calls to the replacement broker (up to 8
+    times), preserving `wait_id`, `seq`, `enqueued_at_ms`, and `deadline_ms`, and withdrawing the ticket if
+    the caller aborted during the swap. When the last holder closes (e.g. a single-Location reload, where the
+    host runs cleanup before the new `setup()`), the call returns `ok: false, reason: "broker stopped",
+    retryable: true, wait_id, retry_until_ms`. Retrying with `wait_id` (same session and placement
+    constraints) resumes the ticket or fails without claiming/enqueueing fresh if it is no longer active;
+    retrying with `claim_key` returns a live matching lease (`existing_claim: true`), resumes a matching live
+    ticket, or enqueues fresh at the tail once expired (or if the same session changes placement constraints).
+    Cross-session reuse of a queued `wait_id` or `claim_key` is refused. A duplicate retry of an already
+    attached ticket supersedes the earlier caller (`queue wait superseded by retry`) so only one caller can
+    receive the grant.
+  - **Bounded cleanup:** expired tickets are deleted on drain, boot, stop, and `pruneTelemetry()`, and a
+    single `unref`'d timer wakes the queue when the earliest detached ticket expires. Surviving detached
+    tickets are capped at `MAX_DETACHED_WAITS` (500, keeping earliest `seq`); `_fleet_wait_grant` is pruned
+    past `WAIT_GRANT_RETENTION_MS` (7 days, preserving active waiters) and strictly capped at
+    `MAX_WAIT_GRANT_ROWS` (1,000, keeping the newest grants).
 - **Visibility:** `listWaitQueue()` and `FleetSnapshot.wait_queue` expose each waiter's position, session, title,
-  kind, length, mode and deadline. `FleetSnapshot` also reports `reserved_free_boxes` and `free_workers`.
+  kind, length, mode, deadline, `state` (`attached` or `detached`), and `reconnect_until_ms`. `FleetSnapshot`
+  also reports `reserved_free_boxes` and `free_workers`.
 - **Virtual clocks:** deadline checks use the broker's `now()` inside `drainWaitQueue()`, so the timers are only a
   hint; a fake clock and an explicit drain fully control the queue in tests.
 
@@ -245,7 +276,7 @@ Placement, reserved capacity, and queueing rules:
 A queued `boxes.pick` / `boxes.run` wait lives exactly as long as the call that queued it.
 
 - **Abort.** The tool call's `signal` (and an RPC call's `signal`) is passed into `pickOrWait`. Cancelling the Code Mode job, stopping the agent, interrupting the call or dropping the RPC connection removes the waiter from the queue at once; the call returns `ok: false, reason: "queue wait aborted"`. A caller that already aborted never claims a box, and a grant that lands after the abort is released (`cancelled`) instead of being orphaned until grace.
-- **Session end.** `session.deleted`, `session.execution.interrupted` and `session.execution.failed` withdraw every waiter that session owns.
+- **Session end.** `session.deleted`, `session.execution.interrupted` (except `reason: "shutdown"`, which the host emits while keeping the session's execution claim for restart recovery) and `session.execution.failed` withdraw every attached or detached waiter that session owns.
 - **Explicit withdraw.** `boxes.cancel_wait({ id | claim_key | session_id })` (no argument: the caller's own session) withdraws queued waits; `boxes.release({ task_id: "wait_…" })` accepts a wait id too. Pick results carry `wait_id`.
 - **Motivating report (#240, 2026-12-12).** A cancelled background job's child agent left its `size: "large"` pick at the head of the queue for minutes. The small waiters seen "stuck" next to it with 11 free small boxes were pinned (`box:`) to a box another session claimed between their dry-run preview and their pinned pick; the queue held them for that box, and `boxes.list` did not show the pin.
 
