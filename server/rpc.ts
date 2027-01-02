@@ -21,6 +21,10 @@ export const BoxesRpc = {
         type: "object",
         properties: {
           history_limit: { type: "number", description: "Load samples to include per box (default 240)." },
+          stats_window_hours: {
+            type: "number",
+            description: "Lookback window in hours for queue wait and claim/idle sizing stats (default 24, max 168, 0 for live only).",
+          },
         },
         additionalProperties: false,
       },
@@ -104,7 +108,9 @@ export const BoxesRpc = {
           box: { type: "string", description: "Pin to a worker box key; the master is still refused." },
           grace_sec: {
             type: "number",
-            description: "Grace window in seconds between commands after the last shell exits (default 900).",
+            description:
+              "Grace window in seconds between commands after the last shell exits (default 900). " +
+              "Safety net only; still call boxes.release explicitly when the workflow ends.",
           },
           claim_key: { type: "string" },
           dry_run: { type: "boolean" },

@@ -6,6 +6,7 @@ import path from "node:path"
 import { FleetDb } from "./db.ts"
 import {
   DEFAULT_GRACE_SEC,
+  DEFAULT_STATS_WINDOW_MS,
   RAW_RETENTION_MS,
   STALE_AFTER_MS,
   TASK_RETENTION_MS,
@@ -843,6 +844,15 @@ describe("file database", () => {
       expect(columns("_fleet_task")).toContain("grace_sec")
       expect(columns("_fleet_task")).toContain("has_run_shell")
       expect(columns("_fleet_task")).toContain("last_exit_code")
+      expect(columns("_fleet_queue_wait")).toEqual([
+        "id",
+        "size",
+        "pinned",
+        "outcome",
+        "enqueued_at_ms",
+        "ended_at_ms",
+        "waited_ms",
+      ])
 
       // Pre-existing rows read back as auto / never used / unknown home.
       expect(db.getBox("w1")?.gc_enabled).toBeNull()
@@ -1085,6 +1095,315 @@ describe("task liveness", () => {
     expect(progress?.heartbeat_at_ms).toBe(BASE + 4_000)
     expect(progress?.lease_expires_at_ms).toBe(BASE + 64_000)
   })
+})
 
+describe("sizing stats and trailing idle preservation", () => {
+  const GIB = 1024 * 1024 * 1024
+
+  test("releaseTask preserves heartbeat_at_ms for manual picks and updates it for bound runs", () => {
+    const db = openDb()
+    const box = db.registerBox({ key: "worker-1", transport: "paired", cores: 4, ram_bytes: 8 * GIB }, BASE)
+
+    const pick = db.claimTask({ boxId: box.id, title: "manual", nowMs: BASE }).task
+    db.recordShellStart(pick.id, BASE + 5_000)
+    db.recordShellExit(pick.id, 0, BASE + 25_000)
+    const releasedPick = db.releaseTask(pick.id, { status: "done", nowMs: BASE + 925_000 })
+    expect(releasedPick?.heartbeat_at_ms).toBe(BASE + 25_000)
+    expect(releasedPick?.ended_at_ms).toBe(BASE + 925_000)
+
+    const run = db.claimTask({ boxId: box.id, title: "single", nowMs: BASE + 1_000_000 }).task
+    db.bindShell(run.id, "sh_1", BASE + 1_000_100)
+    const releasedRun = db.releaseTask(run.id, { status: "done", nowMs: BASE + 1_003_000 })
+    expect(releasedRun?.heartbeat_at_ms).toBe(BASE + 1_003_000)
+    expect(releasedRun?.ended_at_ms).toBe(BASE + 1_003_000)
+  })
+
+  test("getSizingStats returns empty defaults and clamps windowMs", () => {
+    const db = openDb()
+    const empty = db.getSizingStats({ nowMs: BASE })
+    expect(empty.window_ms).toBe(DEFAULT_STATS_WINDOW_MS)
+    expect(empty.queue).toEqual({
+      count: 0,
+      granted: 0,
+      timed_out: 0,
+      cancelled: 0,
+      stopped: 0,
+      pinned: 0,
+      total_ms: 0,
+      avg_ms: null,
+      p50_ms: null,
+      p95_ms: null,
+      max_ms: null,
+      unpinned_avg_ms: null,
+      unpinned_max_ms: null,
+      current_count: 0,
+      current_max_ms: null,
+    })
+    expect(empty.claims.ended).toBe(0)
+    expect(empty.claims.claimed_sec_avg).toBeNull()
+    expect(empty.claims.claimed_sec_p50).toBeNull()
+    expect(empty.claims.claimed_sec_p95).toBeNull()
+    expect(empty.claims.claimed_sec_max).toBeNull()
+    expect(empty.claims.pick_idle_tail_sec_avg).toBeNull()
+    expect(empty.claims.idle_tail_sec_max).toBeNull()
+    expect(empty.claims.active_idle_sec_max).toBeNull()
+    expect(empty.by_size.small.workers).toBe(0)
+    expect(empty.by_size.large.workers).toBe(0)
+
+    expect(db.getSizingStats({ nowMs: BASE, windowMs: TASK_RETENTION_MS * 10 }).window_ms).toBe(TASK_RETENTION_MS)
+    expect(db.getSizingStats({ nowMs: BASE, windowMs: -500 }).window_ms).toBe(0)
+    expect(db.getSizingStats({ nowMs: BASE, windowMs: Number.NaN }).window_ms).toBe(DEFAULT_STATS_WINDOW_MS)
+  })
+
+  test("summarizes queue waits by outcome, pin, percentile, size, and window, and prunes old rows", () => {
+    const db = openDb()
+    const now = 1_800_000_000_000
+    const hour = 3_600_000
+
+    // Outside the 1h window (and older than retention for the first one).
+    db.recordQueueWait({
+      size: "small",
+      outcome: "granted",
+      enqueuedAtMs: now - TASK_RETENTION_MS - 20_000,
+      endedAtMs: now - TASK_RETENTION_MS - 10_000,
+      waitedMs: 10_000,
+    })
+    db.recordQueueWait({
+      size: "large",
+      outcome: "timeout",
+      enqueuedAtMs: now - 2 * hour - 300_000,
+      endedAtMs: now - 2 * hour,
+      waitedMs: 300_000,
+    })
+
+    // Inside the 1h window: 3 small (one pinned), 1 large.
+    db.recordQueueWait({
+      size: "small",
+      outcome: "granted",
+      enqueuedAtMs: now - 10_000,
+      endedAtMs: now - 8_000,
+      waitedMs: 2_000,
+    })
+    db.recordQueueWait({
+      size: "small",
+      pinned: true,
+      outcome: "timeout",
+      enqueuedAtMs: now - 70_000,
+      endedAtMs: now - 10_000,
+      waitedMs: 60_000,
+    })
+    db.recordQueueWait({
+      size: "small",
+      outcome: "cancelled",
+      enqueuedAtMs: now - 9_000,
+      endedAtMs: now - 5_000,
+      waitedMs: 4_000,
+    })
+    db.recordQueueWait({
+      size: "large",
+      outcome: "stopped",
+      enqueuedAtMs: now - 12_000,
+      endedAtMs: now - 2_000,
+      waitedMs: 10_000,
+    })
+
+    const stats = db.getSizingStats({
+      nowMs: now,
+      windowMs: hour,
+      waitQueue: [
+        { size: "small", waited_ms: 1_500 },
+        { size: "large", waited_ms: 9_000 },
+        { size: "large", waited_ms: 3_000 },
+      ],
+    })
+
+    expect(stats.queue).toEqual({
+      count: 4,
+      granted: 1,
+      timed_out: 1,
+      cancelled: 1,
+      stopped: 1,
+      pinned: 1,
+      total_ms: 76_000,
+      avg_ms: 19_000,
+      p50_ms: 4_000,
+      p95_ms: 60_000,
+      max_ms: 60_000,
+      unpinned_avg_ms: Math.round(16_000 / 3),
+      unpinned_max_ms: 10_000,
+      current_count: 3,
+      current_max_ms: 9_000,
+    })
+    expect(stats.by_size.small.queue.count).toBe(3)
+    expect(stats.by_size.small.queue.pinned).toBe(1)
+    expect(stats.by_size.small.queue.unpinned_avg_ms).toBe(3_000)
+    expect(stats.by_size.small.queue.unpinned_max_ms).toBe(4_000)
+    expect(stats.by_size.small.queue.current_count).toBe(1)
+    expect(stats.by_size.small.queue.current_max_ms).toBe(1_500)
+    expect(stats.by_size.large.queue.count).toBe(1)
+    expect(stats.by_size.large.queue.stopped).toBe(1)
+    expect(stats.by_size.large.queue.current_count).toBe(2)
+    expect(stats.by_size.large.queue.current_max_ms).toBe(9_000)
+
+    // windowMs = 0 keeps live queue counts and omits settled history.
+    const liveOnly = db.getSizingStats({
+      nowMs: now,
+      windowMs: 0,
+      waitQueue: [{ size: "large", waited_ms: 5_000 }],
+    })
+    expect(liveOnly.queue.count).toBe(0)
+    expect(liveOnly.queue.current_count).toBe(1)
+    expect(liveOnly.queue.current_max_ms).toBe(5_000)
+
+    // Nearest-rank p50/p95 across 20 values (1..20 seconds).
+    const db20 = openDb()
+    for (let i = 1; i <= 20; i++) {
+      db20.recordQueueWait({
+        size: "large",
+        outcome: "granted",
+        enqueuedAtMs: now - i * 1_000,
+        endedAtMs: now - 100,
+        waitedMs: i * 1_000,
+      })
+    }
+    const s20 = db20.getSizingStats({ nowMs: now, windowMs: hour })
+    expect(s20.queue.p50_ms).toBe(10_000)
+    expect(s20.queue.p95_ms).toBe(19_000)
+    expect(s20.queue.max_ms).toBe(20_000)
+
+    // Pruning drops expired queue waits without altering the return shape.
+    expect(db.pruneTelemetry(now)).toEqual({ rawDeleted: 0, rollupDeleted: 0, tasksDeleted: 0 })
+    const raw = (db as unknown as { db: Database }).db
+    const remaining = raw.query("SELECT COUNT(*) AS n FROM _fleet_queue_wait").get() as { n: number }
+    expect(remaining.n).toBe(5)
+  })
+
+  test("summarizes claim durations, trailing idle, window clipping, and worker counts by size", () => {
+    const db = openDb()
+    const now = 1_800_000_000_000
+    const windowMs = 3_600_000 // 1 hour
+    const since = now - windowMs
+
+    // Master, monitor, draining, stale, dirty, and healthy workers.
+    db.registerBox({ key: "local", transport: "local", role: "master", is_master: true, cores: 16, ram_bytes: 64 * GIB }, now)
+    db.updateBoxDiscovery("local", { last_seen_ms: now }, now)
+    const monitor = db.registerBox({ key: "mon-1", transport: "ssh", role: "monitor", cores: 4, ram_bytes: 8 * GIB }, now)
+    db.updateBoxDiscovery(monitor.key, { last_seen_ms: now }, now)
+    const draining = db.registerBox({ key: "drain-1", transport: "ssh", state: "draining", cores: 4, ram_bytes: 8 * GIB }, now)
+    db.updateBoxDiscovery(draining.key, { last_seen_ms: now }, now)
+
+    const small1 = db.registerBox({ key: "small1", transport: "paired", cores: 4, ram_bytes: 8 * GIB }, now)
+    db.updateBoxDiscovery(small1.key, { last_seen_ms: now }, now)
+    const smallStale = db.registerBox({ key: "small2", transport: "paired", cores: 4, ram_bytes: 8 * GIB }, now)
+    db.updateBoxDiscovery(smallStale.key, { last_seen_ms: now - STALE_AFTER_MS - 1_000 }, now)
+
+    const large1 = db.registerBox({ key: "large1", transport: "paired", cores: 8, ram_bytes: 16 * GIB }, now)
+    db.updateBoxDiscovery(large1.key, { last_seen_ms: now }, now)
+    const largeDirty = db.registerBox({ key: "large2", transport: "paired", cores: 8, ram_bytes: 16 * GIB }, now)
+    db.updateBoxDiscovery(largeDirty.key, { last_seen_ms: now }, now)
+    db.markBoxNeedsClean(largeDirty.id, "pending sweep", now)
+    const largeFree = db.registerBox({ key: "large3", transport: "paired", cores: 8, ram_bytes: 16 * GIB }, now)
+    db.updateBoxDiscovery(largeFree.key, { last_seen_ms: now }, now)
+
+    // 1) small1: manual pick spanning window start (started 600s before since,
+    //    shell exited 300s before since, released 600s after since -> 1200s total,
+    //    900s trailing idle >= DEFAULT_GRACE_SEC -> grace_ended_count).
+    const p1 = db.claimTask({ boxId: small1.id, title: "forgot release", nowMs: since - 600_000 }).task
+    db.recordShellStart(p1.id, since - 500_000)
+    db.recordShellExit(p1.id, 0, since - 300_000)
+    db.releaseTask(p1.id, { status: "done", nowMs: since + 600_000 })
+
+    // 2) small1: boxes.run (100s, 0 trailing idle).
+    const r1 = db.claimTask({ boxId: small1.id, title: "run job", nowMs: since + 700_000 }).task
+    db.bindShell(r1.id, "sh_run", since + 700_000)
+    db.releaseTask(r1.id, { status: "done", nowMs: since + 800_000 })
+
+    // 3) small1: readonly manual pick released promptly (40s total, 10s idle tail);
+    //    must NOT count toward exclusive_*_in_window.
+    const ro = db.claimTask({ boxId: small1.id, title: "ro", mode: "readonly", nowMs: since + 900_000 }).task
+    db.recordShellStart(ro.id, since + 910_000)
+    db.recordShellExit(ro.id, 0, since + 930_000)
+    db.releaseTask(ro.id, { status: "done", nowMs: since + 940_000 })
+
+    // 4) small1: manual pick with grace_sec = 0 released immediately -> not grace_ended.
+    const pZero = db.claimTask({ boxId: small1.id, title: "zero grace", graceSec: 0, nowMs: since + 1_000_000 }).task
+    db.releaseTask(pZero.id, { status: "cancelled", nowMs: since + 1_000_000 })
+
+    // 5) small1: unused manual pick expired after 900s.
+    const pExp = db.claimTask({ boxId: small1.id, title: "unused", nowMs: since + 1_100_000 }).task
+    db.expireTask(pExp.id, since + 2_000_000, "idle past grace")
+    db.clearBoxNeedsClean(small1.id, since + 2_000_000)
+
+    // 6) small1: active exclusive manual pick (started 300s ago, idle 120s).
+    const pActiveIdle = db.claimTask({ boxId: small1.id, title: "active idle", nowMs: now - 300_000 }).task
+    db.recordShellStart(pActiveIdle.id, now - 250_000)
+    db.recordShellExit(pActiveIdle.id, 0, now - 120_000)
+
+    // 7) large1: active exclusive manual pick currently running a tracked shell (0 idle).
+    const pActiveBusy = db.claimTask({ boxId: large1.id, title: "active busy", nowMs: now - 200_000 }).task
+    db.recordShellStart(pActiveBusy.id, now - 180_000)
+
+    // 8) large1: finished task outside the window (ignored).
+    const old = db.claimTask({ boxId: large1.id, title: "old", mode: "readonly", nowMs: since - 500_000 }).task
+    db.releaseTask(old.id, { status: "done", nowMs: since - 1_000 })
+
+    const stats = db.getSizingStats({
+      nowMs: now,
+      windowMs,
+      activeShellTaskIds: new Set([pActiveBusy.id]),
+    })
+
+    // Worker counts exclude master, monitor, and draining.
+    expect(stats.by_size.small.workers).toBe(2)
+    expect(stats.by_size.small.online_workers).toBe(1)
+    expect(stats.by_size.small.free_workers).toBe(0) // small1 holds pActiveIdle
+    expect(stats.by_size.large.workers).toBe(3)
+    expect(stats.by_size.large.online_workers).toBe(3)
+    expect(stats.by_size.large.free_workers).toBe(1) // large1 busy, large2 needs_clean, large3 free
+
+    // Small finished: durations [0, 40, 100, 900, 1200] -> total 2240, avg 448, p50 100, p95 1200, max 1200.
+    // Manual picks: p1 (900s idle), ro (10s idle), pZero (0s idle), pExp (900s idle) -> total 1810, avg 453, max 900.
+    // Exclusive in window: p1 (600s clipped, 600s idle clipped) + r1 (100s, 0) + pZero (0, 0) + pExp (900s, 900s) + pActiveIdle (300s, 120s) = 1900s claimed, 1620s idle.
+    const sc = stats.by_size.small.claims
+    expect(sc).toEqual({
+      ended: 5,
+      run_count: 1,
+      pick_count: 4,
+      exclusive_count: 4,
+      expired_count: 1,
+      grace_ended_count: 2,
+      unused_pick_count: 2,
+      claimed_sec_total: 2240,
+      claimed_sec_avg: 448,
+      claimed_sec_p50: 100,
+      claimed_sec_p95: 1200,
+      claimed_sec_max: 1200,
+      idle_tail_sec_total: 1810,
+      pick_idle_tail_sec_avg: Math.round(1810 / 4),
+      idle_tail_sec_max: 900,
+      exclusive_claimed_sec_in_window: 1900,
+      exclusive_idle_tail_sec_in_window: 1620,
+      active_count: 1,
+      active_pick_count: 1,
+      active_claimed_sec_total: 300,
+      active_idle_sec_total: 120,
+      active_idle_sec_max: 120,
+    })
+
+    const lc = stats.by_size.large.claims
+    expect(lc.ended).toBe(0)
+    expect(lc.active_count).toBe(1)
+    expect(lc.active_pick_count).toBe(1)
+    expect(lc.active_claimed_sec_total).toBe(200)
+    expect(lc.active_idle_sec_total).toBe(0)
+    expect(lc.active_idle_sec_max).toBeNull()
+    expect(lc.exclusive_claimed_sec_in_window).toBe(200)
+    expect(lc.exclusive_idle_tail_sec_in_window).toBe(0)
+
+    expect(stats.claims.exclusive_claimed_sec_in_window).toBe(2100)
+    expect(stats.claims.exclusive_idle_tail_sec_in_window).toBe(1620)
+    expect(stats.claims.active_count).toBe(2)
+    expect(stats.claims.active_idle_sec_max).toBe(120)
+  })
 })
 

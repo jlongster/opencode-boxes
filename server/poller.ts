@@ -60,6 +60,7 @@ import type {
   PickRequest,
   PickResult,
   PluginOptions,
+  QueueWaitOutcome,
   RankedBox,
   RegisterBoxInput,
   RunRequest,
@@ -221,11 +222,11 @@ export interface FleetBroker {
    */
   wrapShellCommandForSession?(boxKey: string, sessionId: string | undefined, command: string): Promise<string>
   handleShellEvent(type: "created" | "exited" | "deleted", info: ShellEventInfo): void
-  /** One owner view of the fleet: boxes with flat status/claim fields plus the wait queue. */
-  snapshot(historyLimit?: number): FleetSnapshot
+  /** One owner view of the fleet: boxes with flat status/claim fields, wait queue and sizing stats. */
+  snapshot(historyLimit?: number, statsWindowMs?: number): FleetSnapshot
   /** `snapshot()` after resolving any missing session titles (never fails; bounded wait). */
-  snapshotWithTitles(historyLimit?: number): Promise<FleetSnapshot>
-  getSnapshot(historyLimit?: number): FleetSnapshot
+  snapshotWithTitles(historyLimit?: number, statsWindowMs?: number): Promise<FleetSnapshot>
+  getSnapshot(historyLimit?: number, statsWindowMs?: number): FleetSnapshot
   importBoxesFile(filePath: string): number
 }
 
@@ -555,9 +556,51 @@ export function createBroker(
     }
   }
 
+  function hasTrackedRunningShell(taskId: string): boolean {
+    for (const entry of runningShells.values()) {
+      if (entry.taskId === taskId) return true
+    }
+    return false
+  }
+
+  /** Persist a settled waiter's duration for sizing stats; never alters queue flow. */
+  function recordSettledWait(waiter: WaitQueueWaiter, result: PickResult): void {
+    const endedAtMs = now()
+    const outcome: QueueWaitOutcome = result.ok
+      ? "granted"
+      : result.reason.startsWith("queue wait timed out")
+        ? "timeout"
+        : result.reason === "broker stopped"
+          ? "stopped"
+          : "cancelled"
+    const waitedMs =
+      typeof result.queued_wait_ms === "number" && Number.isFinite(result.queued_wait_ms)
+        ? result.queued_wait_ms
+        : Math.max(0, endedAtMs - waiter.enqueuedAtMs)
+    try {
+      db.recordQueueWait({
+        size: waiter.size,
+        pinned: Boolean(waiter.request.box),
+        outcome,
+        enqueuedAtMs: waiter.enqueuedAtMs,
+        endedAtMs,
+        waitedMs,
+      })
+    } catch {
+      // Sizing telemetry is advisory (e.g. DB already closed during shutdown).
+    }
+  }
+
   /** Flat owner view of one active task. */
-  function ownerView(task: TaskRow, atMs: number): TaskOwnerView {
+  function ownerView(task: TaskRow, atMs: number, activeShellTaskIds: ReadonlySet<string>): TaskOwnerView {
     const sessionId = task.owner_session
+    const idleSince = Math.max(task.heartbeat_at_ms, task.created_at_ms)
+    const isRun = task.shell_id !== null
+    const graceMs = (task.grace_sec ?? DEFAULT_GRACE_SEC) * 1000
+    const graceRemainingSec =
+      isRun || activeShellTaskIds.has(task.id)
+        ? null
+        : Math.max(0, Math.floor((idleSince + graceMs - atMs) / 1000))
     return {
       task_id: task.id,
       title: task.title,
@@ -569,7 +612,10 @@ export function createBroker(
       owner_session_title: sessionId ? (sessionTitleCache.get(sessionId) ?? null) : null,
       created_at_ms: task.created_at_ms,
       claimed_sec: Math.max(0, Math.floor((atMs - task.created_at_ms) / 1000)),
-      idle_sec: Math.max(0, Math.floor((atMs - Math.max(task.heartbeat_at_ms, task.created_at_ms)) / 1000)),
+      idle_sec: Math.max(0, Math.floor((atMs - idleSince) / 1000)),
+      lease_kind: isRun ? "run" : "pick",
+      has_run_shell: task.has_run_shell === 1,
+      grace_remaining_sec: graceRemainingSec,
       hung: task.hung_since_ms != null,
       hung_reason: task.hung_reason,
     }
@@ -596,8 +642,8 @@ export function createBroker(
     return Math.max(lastPollAtMs, persisted)
   }
 
-  /** One owner view: boxes with flat status/claims, the wait queue and free capacity. */
-  function snapshot(historyLimit?: number): FleetSnapshot {
+  /** One owner view: boxes with flat status/claims, wait queue, free capacity and sizing stats. */
+  function snapshot(historyLimit?: number, statsWindowMs?: number): FleetSnapshot {
     const atMs = now()
     // Reporting the option instead of the timer is how a stopped poller used to
     // look alive: only armed timers on a started, non-stopped broker count.
@@ -630,25 +676,39 @@ export function createBroker(
       historyLimit,
       nowMs: atMs,
     })
+    const activeShellTaskIds = new Set<string>()
+    for (const entry of runningShells.values()) activeShellTaskIds.add(entry.taskId)
+    const sizeByBoxId = new Map<number, BoxSize>()
     const boxes = base.boxes.map((box) => {
       const latest = box.latest
+      const size = classifyBoxSize(box.cores, latest?.mem_total ?? box.ram_bytes)
+      sizeByBoxId.set(box.id, size)
       return {
         ...box,
         connection: box.connection ?? box.transport,
         load: latest?.load1 ?? null,
         free_ram_mb: latest?.mem_avail != null ? Math.round(latest.mem_avail / (1024 * 1024)) : null,
-        claims: box.active_tasks.map((task) => ownerView(task, atMs)),
-        size: classifyBoxSize(box.cores, latest?.mem_total ?? box.ram_bytes),
+        claims: box.active_tasks.map((task) => ownerView(task, atMs, activeShellTaskIds)),
+        size,
       }
     })
+    const waitQueue = listWaitQueue()
     const freeBySize = countFreeWorkersBySize(db.listCandidates(), {}, atMs)
+    const stats = db.getSizingStats({
+      nowMs: atMs,
+      windowMs: statsWindowMs,
+      waitQueue,
+      activeShellTaskIds,
+      sizeByBoxId,
+    })
     return {
       ...base,
       boxes,
-      wait_queue: listWaitQueue(),
+      wait_queue: waitQueue,
       reserved_free_boxes: reservedFreeBoxes,
       free_workers: freeBySize.small + freeBySize.large,
       free_workers_by_size: freeBySize,
+      stats,
       poll_age_ms: pollAgeMs,
       poll_stalled: pollStalled,
       poll_stall_reason: pollStallReason,
@@ -697,7 +757,7 @@ export function createBroker(
     }
   }
 
-  async function snapshotWithTitles(historyLimit?: number): Promise<FleetSnapshot> {
+  async function snapshotWithTitles(historyLimit?: number, statsWindowMs?: number): Promise<FleetSnapshot> {
     try {
       const ids = new Set<string>()
       for (const task of db.listTasks({ activeOnly: true })) {
@@ -710,11 +770,11 @@ export function createBroker(
     } catch {
       // Titles are cosmetic: boxes.list must never fail on a slow server.
     }
-    return snapshot(historyLimit)
+    return snapshot(historyLimit, statsWindowMs)
   }
 
-  function getSnapshot(historyLimit?: number): FleetSnapshot {
-    return snapshot(historyLimit)
+  function getSnapshot(historyLimit?: number, statsWindowMs?: number): FleetSnapshot {
+    return snapshot(historyLimit, statsWindowMs)
   }
 
   /* ---------------------------------------------------------------------- */
@@ -1542,6 +1602,7 @@ export function createBroker(
     const detach = waiter.detach
     waiter.detach = null
     detach?.()
+    recordSettledWait(waiter, result)
     waiter.resolve({ ...result, wait_id: waiter.id })
   }
 
@@ -1727,6 +1788,9 @@ export function createBroker(
     opts: { status?: "done" | "failed" | "cancelled"; error?: string | null } = {},
   ): TaskRow | null {
     const atMs = now()
+    // Releasing a manual pick while a tracked shell is still running is not
+    // trailing idle time; recordActivity is a no-op on already-terminal tasks.
+    if (hasTrackedRunningShell(taskId)) db.recordActivity(taskId, atMs)
     const task = db.releaseTask(taskId, { ...opts, nowMs: atMs })
     if (!task) return null
     // Rule 6: every lease end flags the box and sweeps the task's slice,

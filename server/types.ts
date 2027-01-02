@@ -23,6 +23,8 @@ export const RAW_RETENTION_MS = 6 * 60 * 60 * 1000
 export const ROLLUP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 /** Terminal task record retention: 7 days. */
 export const TASK_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+/** Default lookback window for queue wait and claim/idle sizing stats (24 hours). */
+export const DEFAULT_STATS_WINDOW_MS = 24 * 60 * 60 * 1000
 /** Default grace window (15 minutes) kept after a manual pick or after its last shell exits, so multi-command workflows don't lose the box between turns. */
 export const DEFAULT_GRACE_SEC = 900
 /** @deprecated Alias kept only for internal column defaults. */
@@ -513,8 +515,111 @@ export interface TaskOwnerView {
   readonly created_at_ms?: number
   /** Age of the claim in whole seconds at snapshot time. */
   readonly claimed_sec?: number
+  /** Single-shell `boxes.run` (`shell_id != null`) or manual `boxes.pick` (`shell_id == null`). */
+  readonly lease_kind?: "run" | "pick"
+  /** True once at least one shell has started under this lease. */
+  readonly has_run_shell?: boolean
+  /** Whole seconds left in a manual `pick`'s grace window with no tracked running shell, else null. */
+  readonly grace_remaining_sec?: number | null
   readonly hung: boolean
   readonly hung_reason: string | null
+}
+
+/** Terminal outcome of a request that entered the fair waiting queue. */
+export type QueueWaitOutcome = "granted" | "timeout" | "cancelled" | "stopped"
+
+/** Queue wait summary for one box size or the whole fleet over a lookback window. */
+export interface QueueWaitStats {
+  /** Settled queued waits in the window (excludes immediate picks that never queued). */
+  readonly count: number
+  readonly granted: number
+  readonly timed_out: number
+  readonly cancelled: number
+  readonly stopped: number
+  /** Settled waits pinned to a specific `box` (distinguishes pin contention from fleet shortage). */
+  readonly pinned: number
+  /** Wait-time distribution across settled waits in ms (null when `count === 0`). */
+  readonly total_ms: number
+  readonly avg_ms: number | null
+  readonly p50_ms: number | null
+  readonly p95_ms: number | null
+  readonly max_ms: number | null
+  /** Wait time across unpinned settled waits only in ms (null when none). */
+  readonly unpinned_avg_ms: number | null
+  readonly unpinned_max_ms: number | null
+  /** Waiters currently sitting in `wait_queue` at snapshot time. */
+  readonly current_count: number
+  readonly current_max_ms: number | null
+}
+
+/** Claim duration and trailing idle-time summary for one box size or the whole fleet. */
+export interface ClaimStats {
+  /** Finished leases whose `ended_at_ms` falls within the lookback window. */
+  readonly ended: number
+  /** Finished single-shell `boxes.run` leases (`shell_id != null`). */
+  readonly run_count: number
+  /** Finished manual `boxes.pick` leases (`shell_id == null`). */
+  readonly pick_count: number
+  /** Finished `exclusive` leases (each holds a whole worker). */
+  readonly exclusive_count: number
+  /** Finished leases that ended with status `expired`. */
+  readonly expired_count: number
+  /** Finished manual `pick` leases whose trailing idle reached their grace window. */
+  readonly grace_ended_count: number
+  /** Finished manual `pick` leases that never started a shell (`has_run_shell = 0`). */
+  readonly unused_pick_count: number
+  /** Full claim duration (whole seconds) across finished leases in the window. */
+  readonly claimed_sec_total: number
+  readonly claimed_sec_avg: number | null
+  readonly claimed_sec_p50: number | null
+  readonly claimed_sec_p95: number | null
+  readonly claimed_sec_max: number | null
+  /**
+   * Trailing idle time (whole seconds) from last recorded activity to lease end
+   * on finished manual `pick` leases (excludes earlier inter-command gaps;
+   * `boxes.run` leases have 0 grace and are excluded).
+   */
+  readonly idle_tail_sec_total: number
+  readonly pick_idle_tail_sec_avg: number | null
+  readonly idle_tail_sec_max: number | null
+  /**
+   * Exclusive lease time and manual-pick trailing idle time (whole seconds)
+   * clipped to `[now - window_ms, now]`, including currently active exclusive
+   * leases. Compare against `workers * (window_ms / 1000)` for utilization.
+   */
+  readonly exclusive_claimed_sec_in_window: number
+  readonly exclusive_idle_tail_sec_in_window: number
+  /** Currently active leases at snapshot time. */
+  readonly active_count: number
+  readonly active_pick_count: number
+  readonly active_claimed_sec_total: number
+  /** Idle time (whole seconds) across active manual `pick` leases with no tracked running shell. */
+  readonly active_idle_sec_total: number
+  readonly active_idle_sec_max: number | null
+}
+
+/** Per-size capacity and recent queue/claim visibility for fleet sizing. */
+export interface SizeSizingStats {
+  /** Active, non-master `role = "worker"` boxes of this size (online, stale, or offline). */
+  readonly workers: number
+  /** Subset of `workers` whose last probe is within `STALE_AFTER_MS`. */
+  readonly online_workers: number
+  /** Subset of `online_workers` that are clean and hold no active exclusive lease. */
+  readonly free_workers: number
+  readonly queue: QueueWaitStats
+  readonly claims: ClaimStats
+}
+
+/** Lightweight queue wait and claim/idle visibility for sizing the worker fleet. */
+export interface FleetSizingStats {
+  /** Lookback window length in ms (default `DEFAULT_STATS_WINDOW_MS`, capped at `TASK_RETENTION_MS`). */
+  readonly window_ms: number
+  readonly queue: QueueWaitStats
+  readonly claims: ClaimStats
+  readonly by_size: {
+    readonly small: SizeSizingStats
+    readonly large: SizeSizingStats
+  }
 }
 
 export interface SnapshotBox {
@@ -583,6 +688,8 @@ export interface FleetSnapshot {
   readonly free_workers?: number
   /** Free workers split by box size, for per-size reserved capacity. */
   readonly free_workers_by_size?: { readonly small: number; readonly large: number }
+  /** Lightweight queue wait and claim/idle time summary for fleet sizing. */
+  readonly stats?: FleetSizingStats
 }
 
 export interface PluginOptions {

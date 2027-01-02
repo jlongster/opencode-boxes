@@ -13,6 +13,7 @@ import plugin, {
   registerShellCommandHook,
 } from "../server.ts"
 import { BoxesRpc } from "./rpc.ts"
+import { TASK_RETENTION_MS } from "./types.ts"
 
 const GIB = 1024 * 1024 * 1024
 
@@ -372,8 +373,10 @@ function createFakeBroker() {
       calls.sessionEvents.push({ type, sessionId })
       return 1
     },
-    getSnapshot: (historyLimit?: number) => {
+    getSnapshot: (historyLimit?: number, statsWindowMs?: number) => {
       calls.snapshotLimits.push(historyLimit)
+      ;(calls as any).snapshotWindows = (calls as any).snapshotWindows ?? []
+      ;(calls as any).snapshotWindows.push(statsWindowMs)
       return SNAPSHOT
     },
     importBoxesFile: () => 0,
@@ -858,5 +861,83 @@ describe("queued waits end with their caller (#240)", () => {
     })
     expect(parseSessionEndEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_a" } })).toBeNull()
     expect(parseSessionEndEvent({ type: "shell.exited", data: { sessionID: "ses_a" } })).toBeNull()
+  })
+})
+
+describe("lease efficiency guidance and sizing stats surface", () => {
+  test("guides agents toward boxes.run for standalone commands and explicit boxes.release for manual picks", () => {
+    const { broker } = createFakeBroker()
+    const namespaces: any[] = []
+    const added: any[] = []
+    registerBoxesTools(
+      {
+        namespace: (input: any) => namespaces.push(input),
+        add: (definition: any) => added.push(definition),
+      },
+      broker,
+    )
+    const byName = new Map(added.map((definition) => [definition.name, definition]))
+
+    const nsDesc = namespaces[0].description.toLowerCase()
+    expect(nsDesc).toContain("boxes.run")
+    expect(nsDesc).toContain("standalone")
+    expect(nsDesc).toContain("boxes.release")
+
+    const runDesc = byName.get("run")!.description.toLowerCase()
+    expect(runDesc).toContain("preferred for standalone commands")
+    expect(runDesc).toContain("immediately")
+    expect(runDesc).toContain("boxes.pick")
+
+    const pickDesc = byName.get("pick")!.description.toLowerCase()
+    expect(pickDesc).toContain("prefer boxes.run")
+    expect(pickDesc).toContain("multi-step")
+    expect(pickDesc).toContain("boxes.release")
+    expect(pickDesc).toContain("15-minute grace")
+
+    const releaseDesc = byName.get("release")!.description.toLowerCase()
+    expect(releaseDesc).toContain("explicitly")
+    expect(releaseDesc).toContain("boxes.pick")
+    expect(releaseDesc).toContain("grace")
+
+    const graceDesc = BoxesRpc.methods.pick.input.properties.grace_sec.description.toLowerCase()
+    expect(graceDesc).toContain("default 900")
+    expect(graceDesc).toContain("boxes.release")
+
+    const listDesc = byName.get("list")!.description.toLowerCase()
+    expect(listDesc).toContain("sizing stats")
+  })
+
+  test("list and snapshot RPC forward clamped stats_window_hours and expose stats and created_at_ms", async () => {
+    const { broker, calls } = createFakeBroker()
+    const fakeStats = { window_ms: 3_600_000, queue: { count: 2 }, claims: { ended: 5 } }
+    const list = createToolDefinitions(broker).find((definition) => definition.name === "list")!
+    expect(list.input.properties.stats_window_hours.type).toBe("number")
+    expect(BoxesRpc.methods.snapshot.input.properties.stats_window_hours.type).toBe("number")
+
+    const withoutStats = await (list.execute as any)({ history_limit: 0 }, {})
+    expect(withoutStats.output.stats).toBeNull()
+    const worker = withoutStats.output.boxes.find((box: any) => box.key === "mac")
+    expect(worker.tasks[0].created_at_ms).toBe(1_000)
+
+    await (list.execute as any)({ stats_window_hours: 1 }, {})
+    await (list.execute as any)({ stats_window_hours: 0 }, {})
+    await (list.execute as any)({ stats_window_hours: 999 }, {})
+    await (list.execute as any)({ stats_window_hours: -2 }, {})
+
+    const handlers = createRpcHandlers(broker)
+    await handlers.snapshot({ history_limit: 1, stats_window_hours: 6 })
+
+    expect((calls as any).snapshotWindows).toEqual([
+      undefined,
+      3_600_000,
+      0,
+      TASK_RETENTION_MS,
+      0,
+      6 * 3_600_000,
+    ])
+
+    broker.getSnapshot = () => ({ ...SNAPSHOT, stats: fakeStats })
+    const withStats = await (list.execute as any)({ stats_window_hours: 1 }, {})
+    expect(withStats.output.stats).toEqual(fakeStats)
   })
 })

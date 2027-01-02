@@ -13,11 +13,13 @@ import { homedir } from "node:os"
 import path from "node:path"
 import {
   DEFAULT_GRACE_SEC,
+  DEFAULT_STATS_WINDOW_MS,
   RAW_RETENTION_MS,
   SNAPSHOT_HISTORY_LIMIT,
   STALE_AFTER_MS,
   TASK_RETENTION_MS,
   TIER_A_INTERVAL_MS,
+  classifyBoxSize,
   defaultSlots,
   isMasterBox,
   normalizeRepoSlug,
@@ -26,18 +28,24 @@ import type {
   BoxCandidate,
   BoxRole,
   BoxRow,
+  BoxSize,
   BoxState,
   BoxTransport,
   CheckoutRow,
+  ClaimStats,
+  FleetSizingStats,
   FleetSnapshot,
   LoadRollup,
   LoadSample,
+  QueueWaitOutcome,
+  QueueWaitStats,
   RegisterBoxInput,
   SnapshotBox,
   TaskMode,
   TaskRepoRow,
   TaskRow,
   TaskStatus,
+  WaitQueueEntry,
 } from "./types.ts"
 
 /** Values bun:sqlite accepts as bound parameters. */
@@ -168,6 +176,19 @@ CREATE TABLE IF NOT EXISTS _fleet_task (
 CREATE INDEX IF NOT EXISTS _fleet_idx_task_box_status ON _fleet_task (box_id, status);
 CREATE INDEX IF NOT EXISTS _fleet_idx_task_status_lease ON _fleet_task (status, lease_expires_at_ms);
 CREATE INDEX IF NOT EXISTS _fleet_idx_task_shell ON _fleet_task (shell_id);
+CREATE INDEX IF NOT EXISTS _fleet_idx_task_ended ON _fleet_task (ended_at_ms);
+
+CREATE TABLE IF NOT EXISTS _fleet_queue_wait (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  size TEXT NOT NULL CHECK (size IN ('small','large')),
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+  outcome TEXT NOT NULL CHECK (outcome IN ('granted','timeout','cancelled','stopped')),
+  enqueued_at_ms INTEGER NOT NULL,
+  ended_at_ms INTEGER NOT NULL,
+  waited_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS _fleet_idx_queue_wait_ended ON _fleet_queue_wait (ended_at_ms);
 
 CREATE TABLE IF NOT EXISTS _fleet_task_repo (
   task_id TEXT NOT NULL REFERENCES _fleet_task(id) ON DELETE CASCADE,
@@ -305,6 +326,207 @@ type RawTask = Omit<TaskRow, "repos">
 /** Pick an incoming value when supplied (including explicit null), else fall back. */
 function pick<T>(incoming: T | undefined, fallback: T): T {
   return incoming === undefined ? fallback : incoming
+}
+
+interface RawQueueWait {
+  size: BoxSize
+  pinned: number
+  outcome: QueueWaitOutcome
+  waited_ms: number
+}
+
+interface RawTaskSizing {
+  id: string
+  box_id: number
+  shell_id: string | null
+  mode: TaskMode
+  status: TaskStatus
+  created_at_ms: number
+  heartbeat_at_ms: number
+  ended_at_ms: number | null
+  grace_sec: number | null
+  has_run_shell: number
+  cores: number | null
+  ram_bytes: number | null
+}
+
+/** Nearest-rank percentile over a pre-sorted ascending array (null when empty). */
+function percentile(sorted: readonly number[], p: number): number | null {
+  if (sorted.length === 0) return null
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+  return sorted[index]
+}
+
+function summarizeQueueWaits(
+  settled: readonly RawQueueWait[],
+  live: readonly Pick<WaitQueueEntry, "waited_ms">[],
+): QueueWaitStats {
+  let granted = 0
+  let timedOut = 0
+  let cancelled = 0
+  let stopped = 0
+  let pinned = 0
+  let totalMs = 0
+  let unpinnedTotalMs = 0
+  let unpinnedCount = 0
+  let unpinnedMaxMs: number | null = null
+  const durations: number[] = []
+
+  for (const row of settled) {
+    const waited = Math.max(0, row.waited_ms)
+    durations.push(waited)
+    totalMs += waited
+    if (row.outcome === "granted") granted += 1
+    else if (row.outcome === "timeout") timedOut += 1
+    else if (row.outcome === "stopped") stopped += 1
+    else cancelled += 1
+
+    if (row.pinned === 1) {
+      pinned += 1
+    } else {
+      unpinnedCount += 1
+      unpinnedTotalMs += waited
+      unpinnedMaxMs = unpinnedMaxMs === null ? waited : Math.max(unpinnedMaxMs, waited)
+    }
+  }
+
+  durations.sort((a, b) => a - b)
+
+  let currentMaxMs: number | null = null
+  for (const waiter of live) {
+    const waited = Math.max(0, waiter.waited_ms)
+    currentMaxMs = currentMaxMs === null ? waited : Math.max(currentMaxMs, waited)
+  }
+
+  const count = durations.length
+  return {
+    count,
+    granted,
+    timed_out: timedOut,
+    cancelled,
+    stopped,
+    pinned,
+    total_ms: totalMs,
+    avg_ms: count > 0 ? Math.round(totalMs / count) : null,
+    p50_ms: percentile(durations, 50),
+    p95_ms: percentile(durations, 95),
+    max_ms: count > 0 ? durations[count - 1] : null,
+    unpinned_avg_ms: unpinnedCount > 0 ? Math.round(unpinnedTotalMs / unpinnedCount) : null,
+    unpinned_max_ms: unpinnedMaxMs,
+    current_count: live.length,
+    current_max_ms: currentMaxMs,
+  }
+}
+
+function summarizeClaims(
+  rows: readonly RawTaskSizing[],
+  nowMs: number,
+  sinceMs: number,
+  activeShellTaskIds: ReadonlySet<string>,
+): ClaimStats {
+  const hasWindow = nowMs > sinceMs
+  let ended = 0
+  let runCount = 0
+  let pickCount = 0
+  let exclusiveCount = 0
+  let expiredCount = 0
+  let graceEndedCount = 0
+  let unusedPickCount = 0
+  let claimedTotalMs = 0
+  let idleTailTotalMs = 0
+  let idleTailMaxMs: number | null = null
+  let exclClaimedInWindowMs = 0
+  let exclIdleInWindowMs = 0
+  let activeCount = 0
+  let activePickCount = 0
+  let activeClaimedTotalMs = 0
+  let activeIdleTotalMs = 0
+  let activeIdleMaxMs: number | null = null
+  const claimedDurationsMs: number[] = []
+
+  for (const row of rows) {
+    const isActive = row.status === "claimed" || row.status === "running"
+    const isPick = row.shell_id === null
+    const idleStartMs = Math.max(row.heartbeat_at_ms, row.created_at_ms)
+
+    if (isActive) {
+      activeCount += 1
+      if (isPick) activePickCount += 1
+      activeClaimedTotalMs += Math.max(0, nowMs - row.created_at_ms)
+      const isIdlePick = isPick && !activeShellTaskIds.has(row.id)
+      if (isIdlePick) {
+        const idleMs = Math.max(0, nowMs - idleStartMs)
+        activeIdleTotalMs += idleMs
+        activeIdleMaxMs = activeIdleMaxMs === null ? idleMs : Math.max(activeIdleMaxMs, idleMs)
+      }
+      if (hasWindow && row.mode === "exclusive") {
+        exclClaimedInWindowMs += Math.max(0, nowMs - Math.max(row.created_at_ms, sinceMs))
+        if (isIdlePick) {
+          exclIdleInWindowMs += Math.max(0, nowMs - Math.max(idleStartMs, sinceMs))
+        }
+      }
+      continue
+    }
+
+    if (!hasWindow || row.ended_at_ms === null) continue
+    const endMs = row.ended_at_ms
+    const claimedMs = Math.max(0, endMs - row.created_at_ms)
+    ended += 1
+    claimedTotalMs += claimedMs
+    claimedDurationsMs.push(claimedMs)
+    if (row.mode === "exclusive") exclusiveCount += 1
+    if (row.status === "expired") expiredCount += 1
+
+    if (isPick) {
+      pickCount += 1
+      if (Number(row.has_run_shell ?? 0) === 0) unusedPickCount += 1
+      const idleTailMs = Math.max(0, endMs - idleStartMs)
+      idleTailTotalMs += idleTailMs
+      idleTailMaxMs = idleTailMaxMs === null ? idleTailMs : Math.max(idleTailMaxMs, idleTailMs)
+      const graceMs = (row.grace_sec ?? DEFAULT_GRACE_SEC) * 1000
+      if (graceMs > 0 && idleTailMs >= graceMs) graceEndedCount += 1
+    } else {
+      runCount += 1
+    }
+
+    if (row.mode === "exclusive") {
+      const overlapEnd = Math.min(endMs, nowMs)
+      exclClaimedInWindowMs += Math.max(0, overlapEnd - Math.max(row.created_at_ms, sinceMs))
+      if (isPick) {
+        exclIdleInWindowMs += Math.max(0, overlapEnd - Math.max(idleStartMs, sinceMs))
+      }
+    }
+  }
+
+  claimedDurationsMs.sort((a, b) => a - b)
+  const toSec = (ms: number) => Math.round(ms / 1000)
+  const p50 = percentile(claimedDurationsMs, 50)
+  const p95 = percentile(claimedDurationsMs, 95)
+
+  return {
+    ended,
+    run_count: runCount,
+    pick_count: pickCount,
+    exclusive_count: exclusiveCount,
+    expired_count: expiredCount,
+    grace_ended_count: graceEndedCount,
+    unused_pick_count: unusedPickCount,
+    claimed_sec_total: toSec(claimedTotalMs),
+    claimed_sec_avg: ended > 0 ? toSec(claimedTotalMs / ended) : null,
+    claimed_sec_p50: p50 !== null ? toSec(p50) : null,
+    claimed_sec_p95: p95 !== null ? toSec(p95) : null,
+    claimed_sec_max: ended > 0 ? toSec(claimedDurationsMs[ended - 1]) : null,
+    idle_tail_sec_total: toSec(idleTailTotalMs),
+    pick_idle_tail_sec_avg: pickCount > 0 ? toSec(idleTailTotalMs / pickCount) : null,
+    idle_tail_sec_max: idleTailMaxMs !== null ? toSec(idleTailMaxMs) : null,
+    exclusive_claimed_sec_in_window: toSec(exclClaimedInWindowMs),
+    exclusive_idle_tail_sec_in_window: toSec(exclIdleInWindowMs),
+    active_count: activeCount,
+    active_pick_count: activePickCount,
+    active_claimed_sec_total: toSec(activeClaimedTotalMs),
+    active_idle_sec_total: toSec(activeIdleTotalMs),
+    active_idle_sec_max: activeIdleMaxMs !== null ? toSec(activeIdleMaxMs) : null,
+  }
 }
 
 /** Snapshot status is derived from box state first, then telemetry freshness. */
@@ -793,12 +1015,14 @@ export class FleetDb {
     return this.atomic(() => {
       const rawDeleted = this.sqlRun("DELETE FROM _fleet_load_15s WHERE at_ms < ?", nowMs - RAW_RETENTION_MS)
       const rollupDeleted = 0
+      const taskCutoff = nowMs - TASK_RETENTION_MS
       const tasksDeleted = this.sqlRun(
         `DELETE FROM _fleet_task
          WHERE status IN ('done','failed','cancelled','expired')
            AND COALESCE(ended_at_ms, heartbeat_at_ms) < ?`,
-        nowMs - TASK_RETENTION_MS,
+        taskCutoff,
       )
+      this.sqlRun("DELETE FROM _fleet_queue_wait WHERE ended_at_ms < ?", taskCutoff)
       return { rawDeleted, rollupDeleted, tasksDeleted }
     })
   }
@@ -1412,6 +1636,10 @@ export class FleetDb {
       if (!task || (task.status !== "claimed" && task.status !== "running")) return null
 
       const status: TaskStatus = opts.status ?? "done"
+      // Keep a manual pick's last activity timestamp so trailing idle time
+      // (ended_at_ms - heartbeat_at_ms) stays visible for sizing, matching
+      // expireTask. A bound boxes.run lease runs until its shell exits (0 grace).
+      const heartbeatAtMs = task.shell_id === null ? task.heartbeat_at_ms : nowMs
       this.sqlRun(
         `UPDATE _fleet_task SET
            status = ?,
@@ -1422,7 +1650,7 @@ export class FleetDb {
         status,
         nowMs,
         opts.error === undefined ? task.error : opts.error,
-        nowMs,
+        heartbeatAtMs,
         id,
       )
       // Free the repo locks so another box can claim the same checkout.
@@ -1600,6 +1828,139 @@ export class FleetDb {
       reason,
       taskId,
     )
+  }
+
+  // ------------------------------------------------------------ sizing stats
+
+  /** Record one settled wait-queue entry for fleet sizing visibility. */
+  recordQueueWait(input: {
+    size: BoxSize
+    pinned?: boolean
+    outcome: QueueWaitOutcome
+    enqueuedAtMs: number
+    endedAtMs: number
+    waitedMs: number
+  }): void {
+    this.sqlRun(
+      `INSERT INTO _fleet_queue_wait (
+         size, pinned, outcome, enqueued_at_ms, ended_at_ms, waited_ms
+       ) VALUES (?,?,?,?,?,?)`,
+      input.size,
+      input.pinned ? 1 : 0,
+      input.outcome,
+      Math.round(input.enqueuedAtMs),
+      Math.round(input.endedAtMs),
+      Math.max(0, Math.round(input.waitedMs)),
+    )
+  }
+
+  /**
+   * Summarize queue wait times and claim/trailing-idle durations over a recent
+   * window (overall and split by `small` / `large`) for fleet sizing.
+   */
+  getSizingStats(opts: {
+    nowMs?: number
+    windowMs?: number
+    waitQueue?: readonly Pick<WaitQueueEntry, "size" | "waited_ms">[]
+    activeShellTaskIds?: ReadonlySet<string>
+    sizeByBoxId?: ReadonlyMap<number, BoxSize>
+  } = {}): FleetSizingStats {
+    const nowMs = opts.nowMs ?? Date.now()
+    const rawWindow = opts.windowMs
+    const windowMs =
+      typeof rawWindow === "number" && Number.isFinite(rawWindow)
+        ? Math.max(0, Math.min(TASK_RETENTION_MS, Math.floor(rawWindow)))
+        : DEFAULT_STATS_WINDOW_MS
+    const sinceMs = nowMs - windowMs
+    const waitQueue = opts.waitQueue ?? []
+    const activeShellTaskIds = opts.activeShellTaskIds ?? new Set<string>()
+    const sizeByBoxId = opts.sizeByBoxId
+
+    const waits: RawQueueWait[] =
+      windowMs > 0
+        ? this.sqlAll<RawQueueWait>(
+            `SELECT size, pinned, outcome, waited_ms
+               FROM _fleet_queue_wait
+              WHERE ended_at_ms >= ? AND ended_at_ms <= ?`,
+            sinceMs,
+            nowMs,
+          )
+        : []
+
+    const tasks: RawTaskSizing[] =
+      windowMs > 0
+        ? this.sqlAll<RawTaskSizing>(
+            `SELECT t.id, t.box_id, t.shell_id, t.mode, t.status,
+                    t.created_at_ms, t.heartbeat_at_ms, t.ended_at_ms,
+                    t.grace_sec, t.has_run_shell,
+                    b.cores, b.ram_bytes
+               FROM _fleet_task t
+               JOIN _fleet_box b ON b.id = t.box_id
+              WHERE t.status IN ('claimed','running')
+                 OR (t.ended_at_ms IS NOT NULL AND t.ended_at_ms >= ? AND t.ended_at_ms <= ?)`,
+            sinceMs,
+            nowMs,
+          )
+        : this.sqlAll<RawTaskSizing>(
+            `SELECT t.id, t.box_id, t.shell_id, t.mode, t.status,
+                    t.created_at_ms, t.heartbeat_at_ms, t.ended_at_ms,
+                    t.grace_sec, t.has_run_shell,
+                    b.cores, b.ram_bytes
+               FROM _fleet_task t
+               JOIN _fleet_box b ON b.id = t.box_id
+              WHERE t.status IN ('claimed','running')`,
+          )
+
+    const waitsBySize: Record<BoxSize, RawQueueWait[]> = { small: [], large: [] }
+    for (const row of waits) waitsBySize[row.size === "large" ? "large" : "small"].push(row)
+
+    const liveBySize: Record<BoxSize, Array<Pick<WaitQueueEntry, "size" | "waited_ms">>> = { small: [], large: [] }
+    for (const waiter of waitQueue) liveBySize[waiter.size === "large" ? "large" : "small"].push(waiter)
+
+    const tasksBySize: Record<BoxSize, RawTaskSizing[]> = { small: [], large: [] }
+    const activeExclBoxIds = new Set<number>()
+    for (const row of tasks) {
+      const size = sizeByBoxId?.get(row.box_id) ?? classifyBoxSize(row.cores, row.ram_bytes)
+      tasksBySize[size].push(row)
+      if ((row.status === "claimed" || row.status === "running") && row.mode === "exclusive") {
+        activeExclBoxIds.add(row.box_id)
+      }
+    }
+
+    const workerCounts: Record<BoxSize, { workers: number; online_workers: number; free_workers: number }> = {
+      small: { workers: 0, online_workers: 0, free_workers: 0 },
+      large: { workers: 0, online_workers: 0, free_workers: 0 },
+    }
+    for (const box of this.listBoxes()) {
+      if (isMasterBox(box) || box.role !== "worker" || box.state !== "active") continue
+      const size = sizeByBoxId?.get(box.id) ?? classifyBoxSize(box.cores, box.ram_bytes)
+      const bucket = workerCounts[size]
+      bucket.workers += 1
+      if (box.last_seen_ms !== null && nowMs - box.last_seen_ms <= STALE_AFTER_MS) {
+        bucket.online_workers += 1
+        if (box.needs_clean === 0 && !activeExclBoxIds.has(box.id)) {
+          bucket.free_workers += 1
+        }
+      }
+    }
+
+    return {
+      window_ms: windowMs,
+      queue: summarizeQueueWaits(waits, waitQueue),
+      claims: summarizeClaims(tasks, nowMs, sinceMs, activeShellTaskIds),
+      by_size: {
+        small: {
+          ...workerCounts.small,
+          queue: summarizeQueueWaits(waitsBySize.small, liveBySize.small),
+          claims: summarizeClaims(tasksBySize.small, nowMs, sinceMs, activeShellTaskIds),
+        },
+        large: {
+          ...workerCounts.large,
+          queue: summarizeQueueWaits(waitsBySize.large, liveBySize.large),
+          claims: summarizeClaims(tasksBySize.large, nowMs, sinceMs, activeShellTaskIds),
+        },
+      },
+    }
   }
 
   // ---------------------------------------------------------------- snapshot

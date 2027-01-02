@@ -6,7 +6,7 @@ import path from "node:path"
 import { FleetDb } from "./db.ts"
 import { __sharedBrokerRegistryForTests, createBroker, getSharedBroker } from "./poller.ts"
 import type { BoxTransportRunner, PairedMachineInfo, ShellStatusInfo } from "./transport.ts"
-import { POLL_STALL_AFTER_MS } from "./types.ts"
+import { DEFAULT_GRACE_SEC, POLL_STALL_AFTER_MS } from "./types.ts"
 import type { PluginOptions } from "./types.ts"
 
 const openDbs: FleetDb[] = []
@@ -2636,5 +2636,293 @@ describe("pinned hardware fail-fast", () => {
     expect(result.ok).toBe(false)
     expect(result.unsatisfiable).not.toBe(true)
     expect(result.reason).toBe("broker stopped")
+  })
+})
+
+describe("sizing visibility", () => {
+  const GIB = 1024 * 1024 * 1024
+
+  function makeSizingEnv(existingDb?: FleetDb) {
+    let clock = 1_800_000_000_000
+    const db = existingDb ?? openDb()
+    const shells = new Map<string, ShellStatusInfo>()
+    let shellSeq = 0
+    const specs: Record<string, { cores: number; ramGiB: number }> = {
+      "worker-small": { cores: 4, ramGiB: 8 },
+      "worker-large": { cores: 8, ramGiB: 16 },
+    }
+    const transport: BoxTransportRunner = {
+      async getServerInfo() {
+        return { hostname: "fleet-host" }
+      },
+      async listPairedMachines() {
+        return Object.keys(specs).map((id) => ({
+          id,
+          status: { type: "online" as const, os: "Linux", arch: "x86_64" },
+        }))
+      },
+      async runOnBox(box, script) {
+        if (script.includes("emit_repo")) return ""
+        if (script.includes("ALIVE=")) return "ALIVE=0\n"
+        const spec = specs[box.key] ?? { cores: 8, ramGiB: 16 }
+        const bytes = spec.ramGiB * GIB
+        return [
+          "os=Linux",
+          "arch=x86_64",
+          "cores=" + spec.cores,
+          "load1=0.2",
+          "load5=0.2",
+          "load15=0.1",
+          "cpu_active=100",
+          "cpu_total=2000",
+          "mem_total=" + bytes,
+          "mem_avail=" + Math.round(bytes * 0.75),
+          "mem_used=" + Math.round(bytes * 0.25),
+          "boot_id=boot-" + box.key,
+          "machine_uid=uid-" + box.key,
+          "disk_total=400000000000",
+          "disk_free=250000000000",
+          "ext_claims=0",
+        ].join("\n")
+      },
+      async startShell() {
+        const id = "sh_" + ++shellSeq
+        shells.set(id, { status: "running", exitCode: null })
+        return { id }
+      },
+      async getShell(id) {
+        return shells.get(id) ?? { status: "missing", exitCode: null }
+      },
+    }
+    const broker = createBroker({
+      db,
+      transport,
+      poll: false,
+      now: () => clock,
+      sleep: async () => {},
+    })
+    return {
+      db,
+      broker,
+      shells,
+      now: () => clock,
+      setNow: (ms: number) => {
+        clock = ms
+      },
+      advance: (ms: number) => {
+        clock += ms
+      },
+    }
+  }
+
+  test("tracks lease_kind, grace_remaining_sec, and trailing idle across pick, mid-shell release, grace reap, and run", async () => {
+    expect(DEFAULT_GRACE_SEC).toBe(900)
+    const env = makeSizingEnv()
+    await env.broker.refresh({ repos: false })
+
+    // 1) Manual pick: starts idle in grace with default 900s window.
+    const picked = env.broker.pick({ title: "multi-step", box: "worker-small", caller_session: "ses_a" })
+    expect(picked.ok).toBe(true)
+    const pickId = picked.task!.id
+
+    env.advance(10_000)
+    let snap = env.broker.getSnapshot(0)
+    let claim = snap.boxes.find((b) => b.key === "worker-small")!.claims![0]
+    expect(claim.lease_kind).toBe("pick")
+    expect(claim.has_run_shell).toBe(false)
+    expect(claim.claimed_sec).toBe(10)
+    expect(claim.idle_sec).toBe(10)
+    expect(claim.grace_remaining_sec).toBe(890)
+    expect(snap.stats?.by_size.small.claims.active_idle_sec_total).toBe(10)
+
+    // While a tracked shell runs, grace countdown pauses and stats report 0 active idle.
+    env.broker.handleShellEvent("created", { id: "sh_manual_1", cwd: "worker-small:~", sessionID: "ses_a" })
+    env.advance(30_000)
+    snap = env.broker.getSnapshot(0)
+    claim = snap.boxes.find((b) => b.key === "worker-small")!.claims![0]
+    expect(claim.has_run_shell).toBe(true)
+    expect(claim.grace_remaining_sec).toBeNull()
+    expect(snap.stats?.by_size.small.claims.active_idle_sec_total).toBe(0)
+    expect(snap.stats?.by_size.small.claims.active_idle_sec_max).toBeNull()
+
+    // Shell exits: grace restarts; leaving it un-released gets reaped as done with 900s trailing idle.
+    env.broker.handleShellEvent("exited", { id: "sh_manual_1", exitCode: 0, status: "exited" })
+    env.advance(100_000)
+    snap = env.broker.getSnapshot(0)
+    claim = snap.boxes.find((b) => b.key === "worker-small")!.claims![0]
+    expect(claim.grace_remaining_sec).toBe(800)
+    expect(snap.stats?.by_size.small.claims.active_idle_sec_total).toBe(100)
+
+    env.advance(800_000)
+    await env.broker.refresh({ repos: false })
+    await env.broker.reapTasks()
+    expect(env.db.getTask(pickId)?.status).toBe("done")
+
+    snap = env.broker.getSnapshot(0)
+    expect(snap.stats?.by_size.small.claims.ended).toBe(1)
+    expect(snap.stats?.by_size.small.claims.pick_count).toBe(1)
+    expect(snap.stats?.by_size.small.claims.grace_ended_count).toBe(1)
+    expect(snap.stats?.by_size.small.claims.claimed_sec_total).toBe(940)
+    expect(snap.stats?.by_size.small.claims.idle_tail_sec_total).toBe(900)
+
+    // 2) Releasing a manual pick while a tracked shell is still running records 0 trailing idle.
+    const mid = env.broker.pick({ title: "mid-shell", box: "worker-small", caller_session: "ses_b" })
+    expect(mid.ok).toBe(true)
+    env.broker.handleShellEvent("created", { id: "sh_manual_2", cwd: "worker-small:~", sessionID: "ses_b" })
+    env.advance(45_000)
+    env.broker.release(mid.task!.id, { status: "cancelled" })
+    await env.broker.cleanupTask?.("worker-small", mid.task!.id)
+    env.broker.handleShellEvent("exited", { id: "sh_manual_2", exitCode: 1, status: "killed" })
+
+    snap = env.broker.getSnapshot(0)
+    expect(snap.stats?.by_size.small.claims.pick_count).toBe(2)
+    expect(snap.stats?.by_size.small.claims.idle_tail_sec_total).toBe(900)
+    expect(snap.stats?.by_size.small.claims.pick_idle_tail_sec_avg).toBe(450)
+
+    // 3) boxes.run reports lease_kind = "run", grace_remaining_sec = null, and 0 idle tail on exit.
+    await env.broker.refresh({ repos: false })
+    const started = await env.broker.run({ command: "echo ok", box: "worker-large", wait_ms: 0, caller_session: "ses_c" })
+    expect(started.ok).toBe(true)
+    env.advance(20_000)
+    snap = env.broker.getSnapshot(0)
+    const runClaim = snap.boxes.find((b) => b.key === "worker-large")!.claims![0]
+    expect(runClaim.lease_kind).toBe("run")
+    expect(runClaim.has_run_shell).toBe(true)
+    expect(runClaim.grace_remaining_sec).toBeNull()
+    expect(snap.stats?.by_size.large.claims.active_idle_sec_total).toBe(0)
+
+    env.broker.handleShellEvent("exited", { id: started.shell_id!, exitCode: 0, status: "exited" })
+    await env.broker.cleanupTask?.("worker-large", started.task_id!)
+    snap = env.broker.getSnapshot(0)
+    expect(snap.stats?.by_size.large.claims.run_count).toBe(1)
+    expect(snap.stats?.by_size.large.claims.claimed_sec_total).toBe(20)
+    expect(snap.stats?.by_size.large.claims.idle_tail_sec_total).toBe(0)
+    expect(snap.stats?.by_size.large.claims.pick_idle_tail_sec_avg).toBeNull()
+    env.broker.stop()
+  })
+
+  test("records queued wait outcomes across sizes and restarts without counting immediate picks", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "fleet-sizing-"))
+    const dbPath = path.join(dir, "fleet.db")
+    const db = FleetDb.open(dbPath)
+    try {
+      const env = makeSizingEnv(db)
+      await env.broker.refresh({ repos: false })
+
+      // Immediate pickOrWait does not enqueue or record a queue wait.
+      const holdLarge = await env.broker.pickOrWait({
+        title: "hold large",
+        size: "large",
+        caller_session: "ses_hold",
+        queue: true,
+      })
+      expect(holdLarge.ok).toBe(true)
+      expect(env.broker.getSnapshot(0).stats?.queue.count).toBe(0)
+
+      // Queue an unpinned large waiter (granted), a pinned large waiter (timed out),
+      // and an aborted large waiter (cancelled).
+      const abort = new AbortController()
+      const willGrant = env.broker.pickOrWait({
+        title: "grant me",
+        size: "large",
+        caller_session: "ses_a",
+        queue_wait_ms: 60_000,
+      })
+      const willTimeout = env.broker.pickOrWait({
+        title: "pinned timeout",
+        box: "worker-large",
+        size: "large",
+        caller_session: "ses_b",
+        queue_wait_ms: 5_000,
+      })
+      const willAbort = env.broker.pickOrWait(
+        {
+          title: "abort me",
+          size: "large",
+          caller_session: "ses_c",
+          queue_wait_ms: 60_000,
+        },
+        { signal: abort.signal },
+      )
+
+      env.advance(2_000)
+      const whileWaiting = env.broker.getSnapshot(0)
+      expect(whileWaiting.stats?.by_size.large.queue.current_count).toBe(3)
+      expect(whileWaiting.stats?.by_size.large.queue.current_max_ms).toBe(2_000)
+      expect(whileWaiting.stats?.by_size.small.queue.current_count).toBe(0)
+
+      abort.abort()
+      expect((await willAbort).ok).toBe(false)
+
+      env.advance(3_000) // t = +5_000
+      env.broker.drainWaitQueue()
+      expect((await willTimeout).ok).toBe(false)
+
+      env.advance(5_000) // t = +10_000
+      env.broker.release(holdLarge.task!.id, { status: "done" })
+      await env.broker.cleanupTask?.("worker-large", holdLarge.task!.id)
+      const granted = await willGrant
+      expect(granted.ok).toBe(true)
+      expect(granted.queued_wait_ms).toBe(10_000)
+
+      // One more waiter resolved by broker.stop().
+      const willStop = env.broker.pickOrWait({
+        title: "stop me",
+        size: "large",
+        caller_session: "ses_d",
+        queue_wait_ms: 60_000,
+      })
+      env.advance(1_000)
+      env.broker.stop()
+      expect((await willStop).reason).toBe("broker stopped")
+
+      // A fresh broker on the same SQLite database sees the persisted wait history.
+      const restartedAt = env.now()
+      const reopened = FleetDb.open(dbPath)
+      try {
+        const env2 = makeSizingEnv(reopened)
+        env2.setNow(restartedAt)
+        const snap = env2.broker.getSnapshot(0)
+        expect(snap.stats?.by_size.large.queue).toEqual({
+          count: 4,
+          granted: 1,
+          timed_out: 1,
+          cancelled: 1,
+          stopped: 1,
+          pinned: 1,
+          total_ms: 18_000,
+          avg_ms: 4_500,
+          p50_ms: 2_000,
+          p95_ms: 10_000,
+          max_ms: 10_000,
+          unpinned_avg_ms: Math.round(13_000 / 3),
+          unpinned_max_ms: 10_000,
+          current_count: 0,
+          current_max_ms: null,
+        })
+        expect(snap.stats?.by_size.small.queue.count).toBe(0)
+
+        // Closing the DB before stop() must never stop a queued waiter from resolving.
+        const holdSmall = env2.broker.pick({ title: "hold small", box: "worker-small" })
+        expect(holdSmall.ok).toBe(true)
+        const afterClose = env2.broker.pickOrWait({
+          title: "closed db",
+          box: "worker-small",
+          queue_wait_ms: 60_000,
+        })
+        reopened.close()
+        env2.broker.stop()
+        expect((await afterClose).reason).toBe("broker stopped")
+      } finally {
+        try {
+          reopened.close()
+        } catch {}
+      }
+    } finally {
+      try {
+        db.close()
+      } catch {}
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

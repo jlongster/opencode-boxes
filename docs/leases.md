@@ -8,8 +8,8 @@ This document is the authoritative contract for this plugin. Both the plugin (`s
 2. **Master is never selectable.** `local` (`is_master = 1` / `transport = 'local'`) is excluded unconditionally from `boxes.pick` and `boxes.run`, enforced in both `rankBoxes()` and SQLite triggers.
 3. **At most one active exclusive task per box.** Enforced in both `rankBoxes()` (Step 0 hard exclusion) and SQLite partial unique index `idx_fleet_one_excl_per_box`. If every eligible worker already holds an exclusive task, `pick`/`run` returns `ok: false` (never stacks two exclusive tasks on one box, never falls back to master). `readonly` tasks may share a box.
 4. **Lease lifetime = live work lifetime (+ 15 min grace for `pick`).**
-   - **`boxes.run` (single-shell lease, `shell_id != null`):** Held while its bound shell (and its cgroup/containers) is running. Released **immediately** when that shell exits (`done` on exit `0`, `failed` otherwise; **0 grace**).
-   - **`boxes.pick` (manual multi-step lease, `shell_id == null`):** Held while **any** of the following is alive on that box:
+   - **`boxes.run` (single-shell lease, `shell_id != null`, preferred for standalone commands):** Held while its bound shell (and its cgroup/containers) is running. Released **immediately** when that shell exits (`done` on exit `0`, `failed` otherwise; **0 grace**).
+   - **`boxes.pick` (manual multi-step lease, `shell_id == null`):** Use only when multiple commands or background processes must share one lease, and call `boxes.release` explicitly as soon as the workflow finishes (the grace window is a safety net, not the normal exit). Held while **any** of the following is alive on that box:
      - a shell started by `owner_session` or any descendant child/grandchild session (`parentID` lineage);
      - any process in the task's systemd user slice (`opencode-task-<id>.slice`, including daemonized `nohup`/`setsid` and `env -i` children), **excluding** the task's own Docker proxy service `opencode-task-<id>-proxy.service`;
      - any Docker container labeled `opencode.task=<id>`;
@@ -157,14 +157,31 @@ The 15 s Tier A poll is what makes a box online and pickable, so a poller that s
 - Every box in the snapshot carries `connection`, `status`, `load` (latest `load1` or null), `free_ram_mb`
   (latest available RAM, rounded) and `claims`.
 - A claim is a `TaskOwnerView`: `task_id`, `title`, `kind`, `is_long`, `mode`, `status`, `owner_session`,
-  `owner_session_title`, `idle_sec` (seconds since its last heartbeat or creation, whichever is later), `hung` and
-  `hung_reason`.
+  `owner_session_title`, `created_at_ms`, `claimed_sec`, `idle_sec` (seconds since its last heartbeat or creation,
+  whichever is later), `lease_kind` (`"run"` or `"pick"`), `has_run_shell`, `grace_remaining_sec` (whole seconds
+  left in a manual `pick`'s grace window while no tracked shell is running, else `null`), `hung` and `hung_reason`.
 - Session titles are resolved through the transport's `getSessionTitle`, cached (bounded at 500 sessions) and shared
   with the parent-session lookup: one `GET /api/session/:id` fills both. `snapshotWithTitles()` refreshes any title
   the cache lacks before it takes the snapshot, with a tight timeout so `boxes.list` never fails on a slow server.
 - The same snapshot carries the wait queue, so one call shows live claims and who is waiting for a box.
 - It also carries the poller's health (`polling`, `last_poll_at_ms`, `poll_age_ms`, `poll_stalled`,
   `poll_stall_reason`), so one call shows both who owns a box and whether its telemetry is still landing.
+- **Sizing stats (`stats`).** `boxes.list` and the `snapshot` RPC accept an optional `stats_window_hours`
+  (default 24, capped at 168 to match `TASK_RETENTION_MS`, `0` for live-only) and return `FleetSizingStats`
+  overall and split by `by_size.small` / `by_size.large` (with `workers`, `online_workers`, `free_workers`):
+  - `queue`: settled waits persisted in `_fleet_queue_wait` (pruned with `TASK_RETENTION_MS`; immediate
+    non-queued picks are excluded) — `count`, `granted`, `timed_out`, `cancelled`, `stopped`, `pinned`,
+    `total_ms`, `avg_ms`, `p50_ms`, `p95_ms`, `max_ms`, `unpinned_avg_ms`, `unpinned_max_ms` (separating
+    single-box pin contention from fleet shortage), plus live `current_count` and `current_max_ms`.
+  - `claims`: finished lease counts (`ended`, `run_count`, `pick_count`, `exclusive_count`, `expired_count`,
+    `grace_ended_count`, `unused_pick_count`), full claim durations (`claimed_sec_total`/`avg`/`p50`/`p95`/`max`),
+    manual-pick trailing idle time (`idle_tail_sec_total`, `pick_idle_tail_sec_avg`, `idle_tail_sec_max`),
+    window-clipped exclusive utilization (`exclusive_claimed_sec_in_window`, `exclusive_idle_tail_sec_in_window`,
+    including active exclusive leases), and active lease totals (`active_count`, `active_pick_count`,
+    `active_claimed_sec_total`, `active_idle_sec_total`, `active_idle_sec_max`). `releaseTask` preserves
+    `heartbeat_at_ms` for manual `pick` leases (matching `expireTask`; releasing while a tracked shell is still
+    running updates it first), so trailing idle after the last recorded activity survives release. Earlier
+    gaps between commands of a multi-step `pick` are not included in `idle_tail_sec_*`.
 
 ## Edge-Case Rules (Authoritative)
 

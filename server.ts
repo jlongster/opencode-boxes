@@ -22,12 +22,14 @@ import type {
   TaskRow,
 } from "./server/types.ts"
 import { BoxesRpc } from "./server/rpc.ts"
-import { classifyBoxSize } from "./server/types.ts"
+import { TASK_RETENTION_MS, classifyBoxSize } from "./server/types.ts"
 
 const NAMESPACE = "boxes"
 const NAMESPACE_DESCRIPTION =
   "Track registered worker boxes, live load, active task leases, and checked-out git repos/commits. " +
-  "Never assigns tasks to the master box."
+  "Never assigns tasks to the master box. Prefer boxes.run for standalone commands (it releases the lease " +
+  "immediately on exit); use boxes.pick only for multi-step manual workflows and call boxes.release " +
+  "explicitly as soon as the workflow ends."
 const CHANGE_DEBOUNCE_MS = 250
 
 export type { FleetBroker }
@@ -39,19 +41,24 @@ export function createToolDefinitions(broker: FleetBroker) {
       name: "list",
       description:
         "One owner view of every box: live status, connection, load, free RAM, needs_clean, active claims " +
-        "(owner session and title, kind, idleness, hung) and the fair waiting queue. " +
+        "(owner session and title, kind, lease_kind, claimed_sec, idle_sec, grace_remaining_sec, hung), " +
+        "the fair waiting queue, and queue wait and claim/idle sizing stats (overall and by size). " +
         "Leases have no heartbeats: one lasts while the owner's or a subagent's shells, or OPENCODE_TASK_ID processes, run.",
       options: { namespace: NAMESPACE, codemode: true },
       input: {
         type: "object",
         properties: {
           history_limit: { type: "number", description: "Load samples to include per box (default 240, 0 for none)." },
+          stats_window_hours: {
+            type: "number",
+            description: "Lookback window in hours for queue wait and claim/idle sizing stats (default 24, max 168, 0 for live only).",
+          },
         },
         additionalProperties: false,
       },
       output: { type: "object" },
       execute: async (input: any) => {
-        const result = await listBoxes(broker, input?.history_limit)
+        const result = await listBoxes(broker, input?.history_limit, input?.stats_window_hours)
         return { output: result, content: JSON.stringify(result) }
       },
     },
@@ -73,9 +80,14 @@ export function createToolDefinitions(broker: FleetBroker) {
     {
       name: "pick",
       description:
-        "Atomically pick and claim the fastest non-master worker box for the given repos; never selects the master. " +
+        "Atomically pick and claim the fastest non-master worker box for a manual multi-step workflow " +
+        "(several commands or background processes that must persist across commands); never selects the master. " +
+        "Prefer boxes.run instead for a standalone command: boxes.run releases immediately on exit with no idle " +
+        "grace hold. When using boxes.pick, always call boxes.release explicitly as soon as the workflow " +
+        "finishes, fails, or is cancelled rather than leaving the box idle through the 15-minute grace window " +
+        "(which is only a safety net between commands). " +
         "No heartbeat is needed: the lease is held automatically while the owner's or a subagent's shells, or " +
-        "OPENCODE_TASK_ID processes, run, and released after a 15-minute grace (boxes.run releases immediately). " +
+        "OPENCODE_TASK_ID processes, run, and released after a 15-minute grace once idle. " +
         "Long work (kind hunt/long/campaign/fuzz/soak/benchmark, long: true, or est_duration_min >= 15) leaves the " +
         "reserved free workers for short work. Pass queue: true (or queue_wait_ms, alias wait_ms) to wait in the " +
         "fair queue instead of failing when no box is free. The wait ends when the call is aborted (its job " +
@@ -113,8 +125,12 @@ export function createToolDefinitions(broker: FleetBroker) {
     {
       name: "run",
       description:
-        "Pick a worker box, start a shell command there, and briefly wait for short commands. " +
-        "Returns exit code and an output tail when it finishes, or the running shell id and task id. " +
+        "Preferred for standalone commands (a single build, test, check, or script): pick a worker box, start a " +
+        "shell command there, briefly wait for short commands, and release the lease immediately when the shell " +
+        "exits (no idle grace window; no manual boxes.release needed unless stopping early or clearing a hung run). " +
+        "Use boxes.pick only when multiple commands or background processes must share one lease. " +
+        "Returns exit code and an output tail when it finishes, or the running shell id and task id (still " +
+        "released automatically when that shell exits). " +
         "wait_ms is the command-exit wait; queue / queue_wait_ms wait in the fair queue for a box, and " +
         "long / est_duration_min mark long work that leaves reserved capacity for short work. " +
         "A pinned run whose size or est_cores/est_ram_mb exceeds the pinned box's hardware fails fast " +
@@ -141,7 +157,10 @@ export function createToolDefinitions(broker: FleetBroker) {
     {
       name: "release",
       description:
-        "Release a claimed task as done, failed, or cancelled, then refresh the git commits on that box.",
+        "Release a claimed task as done, failed, or cancelled, then refresh the git commits on that box. " +
+        "Always call this explicitly as soon as a manual boxes.pick workflow finishes, fails, or is abandoned " +
+        "so the box is cleaned and freed immediately instead of sitting idle through the 15-minute grace window. " +
+        "Also accepts a queued wait id (wait_…) to withdraw it.",
       options: { namespace: NAMESPACE, codemode: true },
       input: BoxesRpc.methods.release.input,
       output: { type: "object" },
@@ -251,10 +270,12 @@ export function createToolDefinitions(broker: FleetBroker) {
 /** The ten RPC handlers, one per `BoxesRpc.methods` entry. */
 export function createRpcHandlers(broker: FleetBroker) {
   return {
-    snapshot: async (input: any) =>
-      typeof broker.snapshotWithTitles === "function"
-        ? broker.snapshotWithTitles(input?.history_limit)
-        : broker.getSnapshot(input?.history_limit),
+    snapshot: async (input: any) => {
+      const statsWindowMs = toStatsWindowMs(input?.stats_window_hours)
+      return typeof broker.snapshotWithTitles === "function"
+        ? broker.snapshotWithTitles(input?.history_limit, statsWindowMs)
+        : broker.getSnapshot(input?.history_limit, statsWindowMs)
+    },
     register: async (input: any) => broker.register(toRegisterInput(input)),
     remove: async (input: any) => ({ removed: broker.remove(String(input.key)) }),
     pick: async (input: any, context?: any) => {
@@ -377,7 +398,7 @@ export default {
       const events = rpc?.events
       if (!events || typeof events.emit !== "function") return
       try {
-        const snapshot = broker.getSnapshot(0)
+        const snapshot = broker.getSnapshot(0, 0)
         let active = 0
         for (const box of snapshot.boxes) active += box.active_tasks.length
         const emitted: any = events.emit("changed", {
@@ -633,6 +654,7 @@ function compactTask(task: TaskRow) {
     mode: task.mode,
     shell_id: task.shell_id,
     owner_session: task.owner_session,
+    created_at_ms: task.created_at_ms,
     lease_expires_at_ms: task.lease_expires_at_ms,
     heartbeat_at_ms: task.heartbeat_at_ms,
     ended_at_ms: task.ended_at_ms,
@@ -713,12 +735,18 @@ function compactRanked(ranked: any) {
   }
 }
 
-async function listBoxes(broker: FleetBroker, historyLimit?: number) {
+function toStatsWindowMs(hours: unknown): number | undefined {
+  if (typeof hours !== "number" || !Number.isFinite(hours)) return undefined
+  return Math.max(0, Math.min(TASK_RETENTION_MS, Math.round(hours * 3_600_000)))
+}
+
+async function listBoxes(broker: FleetBroker, historyLimit?: number, statsWindowHours?: number) {
+  const statsWindowMs = toStatsWindowMs(statsWindowHours)
   // Titles are part of the owner view, so refresh any the cache lacks first.
   const snapshot =
     typeof broker.snapshotWithTitles === "function"
-      ? await broker.snapshotWithTitles(historyLimit)
-      : broker.getSnapshot(historyLimit)
+      ? await broker.snapshotWithTitles(historyLimit, statsWindowMs)
+      : broker.getSnapshot(historyLimit, statsWindowMs)
   return {
     generated_at_ms: snapshot.generated_at_ms,
     db_path: snapshot.db_path,
@@ -732,6 +760,7 @@ async function listBoxes(broker: FleetBroker, historyLimit?: number) {
     free_workers: snapshot.free_workers ?? 0,
     free_workers_by_size: snapshot.free_workers_by_size ?? { small: 0, large: 0 },
     wait_queue: snapshot.wait_queue ?? [],
+    stats: snapshot.stats ?? null,
     boxes: snapshot.boxes.map((box) => ({
       id: box.id,
       key: box.key,
