@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 
 import {
   OLD_SERVER_ERROR,
@@ -170,6 +173,297 @@ describe("paired machine listing", () => {
     const fetchImpl = (async () => jsonResponse({ data: [machine] })) as unknown as typeof fetch
     const transport = createDefaultTransport({ serverUrl: "http://stub", fetchImpl })
     expect(await transport.listPairedMachines()).toEqual([machine])
+  })
+
+  test("falls back to worker rows of the device list on 404", async () => {
+    const connection = { type: "p2p", route: { path: "direct", rtt: 40 } }
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      if (!String(input).endsWith("/api/experimental/device")) {
+        return new Response("not found", { status: 404 })
+      }
+      return jsonResponse({
+        data: [
+          {
+            id: "dev_1",
+            name: "host-1",
+            workerName: "worker-1",
+            capability: "worker",
+            platform: "linux/x64",
+            status: { type: "online", version: "1.2.3", connection },
+          },
+          { id: "dev_2", name: "worker-2", workerName: "worker-2", capability: "worker", platform: null, status: { type: "offline" } },
+          { id: "dev_3", name: "phone", capability: "client", platform: "ios", status: { type: "online" } },
+        ],
+      })
+    }) as unknown as typeof fetch
+    const transport = createDefaultTransport({ serverUrl: "http://stub", fetchImpl })
+    expect(await transport.listPairedMachines()).toEqual([
+      { id: "worker-1", status: { type: "online", os: "linux", arch: "x64", version: "1.2.3", connection } },
+      { id: "worker-2", status: { type: "offline" } },
+    ])
+  })
+
+  test("handles legacy machine statuses and transports without calling the device route", async () => {
+    const seen: string[] = []
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      seen.push(String(input))
+      return jsonResponse({
+        data: [
+          {
+            id: "worker-1",
+            status: {
+              type: "online",
+              os: "linux",
+              arch: "x64",
+              version: "1.0.0",
+              connection: { type: "iroh", route: { path: "relayed", rtt: 85 } },
+            },
+          },
+          {
+            id: "worker-2",
+            status: { type: "online", os: "darwin", arch: "arm64", connection: { type: "websocket" } },
+          },
+          { id: "worker-3", status: { type: "unpaired" } },
+          { id: "worker-4", status: { type: "incompatible", reason: { type: "protocol-error" } } },
+          { id: "worker-5", status: { type: "online", os: "  ", arch: "", version: "" } },
+          { id: "", status: { type: "online" } },
+          { id: "local", status: { type: "online" } },
+          null,
+          [],
+        ],
+      })
+    }) as unknown as typeof fetch
+    const transport = createDefaultTransport({ serverUrl: "http://stub", fetchImpl })
+    expect(await transport.listPairedMachines()).toEqual([
+      {
+        id: "worker-1",
+        status: {
+          type: "online",
+          os: "linux",
+          arch: "x64",
+          version: "1.0.0",
+          connection: { type: "iroh", route: { path: "relayed", rtt: 85 } },
+        },
+      },
+      {
+        id: "worker-2",
+        status: { type: "online", os: "darwin", arch: "arm64", connection: { type: "websocket" } },
+      },
+      { id: "worker-3", status: { type: "unpaired" } },
+      { id: "worker-4", status: { type: "incompatible" } },
+      { id: "worker-5", status: { type: "online" } },
+    ])
+    expect(seen).toEqual(["http://stub/api/experimental/machine"])
+  })
+
+  test("maps device workerName strictly without falling back to display name or id", async () => {
+    const maxName = "w" + "a".repeat(62)
+    const tooLong = "w" + "a".repeat(63)
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      if (!String(input).endsWith("/api/experimental/device")) {
+        return new Response("", { status: 404 })
+      }
+      return jsonResponse({
+        data: [
+          { id: "dev_1", name: "Display Host", workerName: " worker-1 ", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_2", name: null, workerName: "w2", capability: "worker", current: false, status: { type: "offline" } },
+          { id: "dev_3", name: "long", workerName: maxName, capability: "worker", current: false, status: { type: "offline" } },
+          // Missing, blank, or invalid workerName rows must never fall back to name or id.
+          { id: "dev_4", name: "host-4", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_5", name: "host-5", workerName: null, capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_6", name: "host-6", workerName: "", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_7", name: "host-7", workerName: "   ", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_8", name: "host-8", workerName: "local", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_9", name: "host-9", workerName: "c", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_10", name: "host-10", workerName: "dev_10", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_11", name: "host-11", workerName: "wrk_11", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_12", name: "host-12", workerName: "Worker-12", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_13", name: "host-13", workerName: "1worker", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_14", name: "host-14", workerName: "my worker", capability: "worker", current: false, status: { type: "online" } },
+          { id: "dev_15", name: "host-15", workerName: tooLong, capability: "worker", current: false, status: { type: "online" } },
+          // Clients and legacy token rows are never workers.
+          { id: "dev_16", name: "client", workerName: "worker-client", capability: "client", current: true, status: { type: "online", connection: { type: "http" } } },
+          { id: "old_1", name: null, capability: "client", legacy: true, platform: "ExampleApp/1.0 NetLib/2.0", current: false, status: { type: "offline" } },
+          { id: "old_2", name: "legacy-worker", workerName: "worker-legacy", capability: "worker", legacy: true, current: false, status: { type: "online" } },
+          null,
+          [],
+        ],
+      })
+    }) as unknown as typeof fetch
+    const transport = createDefaultTransport({ serverUrl: "http://stub", fetchImpl })
+    expect(await transport.listPairedMachines()).toEqual([
+      { id: "worker-1", status: { type: "online" } },
+      { id: "w2", status: { type: "offline" } },
+      { id: maxName, status: { type: "offline" } },
+    ])
+  })
+
+  test("parses device platform, transports, and incompatible status", async () => {
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      if (!String(input).endsWith("/api/experimental/device")) {
+        return new Response("", { status: 404 })
+      }
+      return jsonResponse({
+        data: [
+          {
+            id: "dev_1",
+            workerName: "worker-1",
+            capability: "worker",
+            platform: "darwin/arm64",
+            status: { type: "online", version: "1.2.3", connection: { type: "p2p", route: { path: "relayed" } } },
+          },
+          {
+            id: "dev_2",
+            workerName: "worker-2",
+            capability: "worker",
+            platform: "win32/x64",
+            status: { type: "online", connection: { type: "p2p" } },
+          },
+          {
+            id: "dev_3",
+            workerName: "worker-3",
+            capability: "worker",
+            platform: " linux / x86_64 ",
+            status: { type: "online", connection: { type: "http" } },
+          },
+          {
+            id: "dev_4",
+            workerName: "worker-4",
+            capability: "worker",
+            platform: "linux",
+            status: { type: "online" },
+          },
+          {
+            id: "dev_5",
+            workerName: "worker-5",
+            capability: "worker",
+            platform: "linux/",
+            status: { type: "online" },
+          },
+          {
+            id: "dev_6",
+            workerName: "worker-6",
+            capability: "worker",
+            platform: "darwin/arm64",
+            status: { type: "offline" },
+          },
+          {
+            id: "dev_7",
+            workerName: "worker-7",
+            capability: "worker",
+            platform: "linux/x64",
+            status: { type: "incompatible", reason: { type: "protocol-mismatch", worker: 4, server: 5 } },
+          },
+          {
+            id: "dev_8",
+            workerName: "worker-8",
+            capability: "worker",
+            platform: "linux/x64",
+            status: { type: "online", os: "darwin", arch: "arm64" },
+          },
+          {
+            id: "dev_9",
+            workerName: "worker-9",
+            capability: "worker",
+            platform: "linux/arm64",
+            status: { type: "online", os: " ", arch: "" },
+          },
+          // Malformed and user-agent-like platform strings are ignored.
+          { id: "dev_10", workerName: "worker-10", capability: "worker", platform: "/x64", status: { type: "online" } },
+          { id: "dev_11", workerName: "worker-11", capability: "worker", platform: "/", status: { type: "online" } },
+          { id: "dev_12", workerName: "worker-12", capability: "worker", platform: "   ", status: { type: "online" } },
+          { id: "dev_13", workerName: "worker-13", capability: "worker", platform: "linux/x64/extra", status: { type: "online" } },
+          { id: "dev_14", workerName: "worker-14", capability: "worker", platform: "ExampleClient/1.0", status: { type: "online" } },
+          { id: "dev_15", workerName: "worker-15", capability: "worker", platform: "ExampleApp/1.0 NetLib/2.0 OS/3.0", status: { type: "online" } },
+          { id: "dev_16", workerName: "worker-16", capability: "worker", status: [] },
+        ],
+      })
+    }) as unknown as typeof fetch
+    const transport = createDefaultTransport({ serverUrl: "http://stub", fetchImpl })
+    expect(await transport.listPairedMachines()).toEqual([
+      { id: "worker-1", status: { type: "online", os: "darwin", arch: "arm64", version: "1.2.3", connection: { type: "p2p", route: { path: "relayed" } } } },
+      { id: "worker-2", status: { type: "online", os: "win32", arch: "x64", connection: { type: "p2p" } } },
+      { id: "worker-3", status: { type: "online", os: "linux", arch: "x86_64", connection: { type: "http" } } },
+      { id: "worker-4", status: { type: "online", os: "linux" } },
+      { id: "worker-5", status: { type: "online", os: "linux" } },
+      { id: "worker-6", status: { type: "offline", os: "darwin", arch: "arm64" } },
+      { id: "worker-7", status: { type: "incompatible", os: "linux", arch: "x64" } },
+      { id: "worker-8", status: { type: "online", os: "darwin", arch: "arm64" } },
+      { id: "worker-9", status: { type: "online", os: "linux", arch: "arm64" } },
+      { id: "worker-10", status: { type: "online" } },
+      { id: "worker-11", status: { type: "online" } },
+      { id: "worker-12", status: { type: "online" } },
+      { id: "worker-13", status: { type: "online" } },
+      { id: "worker-14", status: { type: "online" } },
+      { id: "worker-15", status: { type: "online" } },
+      { id: "worker-16", status: { type: "offline" } },
+    ])
+  })
+
+  test("does not fall back to the device route on 403 or 500", async () => {
+    for (const code of [403, 500]) {
+      const seen: string[] = []
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        seen.push(String(input))
+        return jsonResponse({ message: "refused" }, code)
+      }) as unknown as typeof fetch
+      const transport = createDefaultTransport({ serverUrl: "http://stub", fetchImpl })
+      expect(await transport.listPairedMachines()).toEqual([])
+      expect(seen).toEqual(["http://stub/api/experimental/machine"])
+    }
+  })
+
+  test("returns an empty list when the device fallback returns 403, 404, or 500", async () => {
+    for (const code of [403, 404, 500]) {
+      const seen: string[] = []
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        seen.push(url)
+        if (url.endsWith("/api/experimental/machine")) return new Response("", { status: 404 })
+        return new Response("", { status: code })
+      }) as unknown as typeof fetch
+      const transport = createDefaultTransport({ serverUrl: "http://stub", fetchImpl })
+      expect(await transport.listPairedMachines()).toEqual([])
+      expect(seen).toEqual([
+        "http://stub/api/experimental/machine",
+        "http://stub/api/experimental/device",
+      ])
+    }
+  })
+
+  test("re-discovers after a 401 on the device fallback route", async () => {
+    const previousUrl = process.env.OPENCODE_SERVER_URL
+    const seen: string[] = []
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      seen.push(url)
+      if (url.endsWith("/api/experimental/machine")) return new Response("", { status: 404 })
+      if (url.startsWith("http://stub-stale/")) {
+        process.env.OPENCODE_SERVER_URL = "http://stub-fresh"
+        return new Response("unauthorized", { status: 401 })
+      }
+      return jsonResponse({
+        data: [
+          { id: "dev_1", workerName: "worker-1", capability: "worker", platform: "linux/x64", status: { type: "online" } },
+        ],
+      })
+    }) as unknown as typeof fetch
+
+    process.env.OPENCODE_SERVER_URL = "http://stub-stale"
+    try {
+      const transport = createDefaultTransport({ fetchImpl })
+      expect(await transport.listPairedMachines()).toEqual([
+        { id: "worker-1", status: { type: "online", os: "linux", arch: "x64" } },
+      ])
+      expect(seen).toEqual([
+        "http://stub-stale/api/experimental/machine",
+        "http://stub-stale/api/experimental/device",
+        "http://stub-fresh/api/experimental/device",
+      ])
+    } finally {
+      if (previousUrl === undefined) delete process.env.OPENCODE_SERVER_URL
+      else process.env.OPENCODE_SERVER_URL = previousUrl
+    }
   })
 
   test("returns an empty list on 404", async () => {
@@ -498,6 +792,159 @@ describe("task lifecycle scripts", () => {
     const text = await new Response(fromRepoRoot.stdout).text()
     expect(await fromRepoRoot.exited).toBe(0)
     expect(text).toMatch(/^BUSY=[01]\n$/)
+  })
+
+  test("legacy busy script checks both opencode-link and opencode-worker against /proc", async () => {
+    expect(() => buildLegacyWorkerBusyScript({ procRoot: "" })).toThrow(/Invalid procRoot/)
+    expect(() => buildLegacyWorkerBusyScript({ procRoot: "/proc\0x" })).toThrow(/Invalid procRoot/)
+
+    async function runWithFakeProc(
+      files: Record<string, string>,
+      opts: { uname?: string; registerSelfUnder?: string } = {},
+    ): Promise<string> {
+      const root = mkdtempSync(join(tmpdir(), "boxes-proc-"))
+      try {
+        const procRoot = join(root, "proc")
+        const binDir = join(root, "bin")
+        mkdirSync(join(procRoot, "self"), { recursive: true })
+        mkdirSync(binDir, { recursive: true })
+        writeFileSync(join(procRoot, "self", "comm"), "sh\n")
+        const unamePath = join(binDir, "uname")
+        writeFileSync(unamePath, `#!/bin/sh\nprintf '%s\\n' '${opts.uname ?? "Linux"}'\n`)
+        chmodSync(unamePath, 0o755)
+
+        for (const [rel, content] of Object.entries(files)) {
+          const full = join(procRoot, rel)
+          mkdirSync(dirname(full), { recursive: true })
+          writeFileSync(full, content)
+        }
+
+        const script = buildLegacyWorkerBusyScript({ procRoot })
+        const argv = opts.registerSelfUnder
+          ? [
+              "/bin/sh",
+              "-c",
+              'mkdir -p "$1/$$" "$1/$2/task/$2"; printf "State:\\tR (running)\\nPPid:\\t%s\\n" "$2" > "$1/$$/status"; printf "%s " "$$" >> "$1/$2/task/$2/children"; exec /bin/sh -c "$3"',
+              "sh",
+              procRoot,
+              opts.registerSelfUnder,
+              script,
+            ]
+          : ["/bin/sh", "-c", script]
+        const proc = Bun.spawn(argv, {
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, PATH: `${binDir}:/usr/bin:/bin` },
+        })
+        const [out, err, code] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ])
+        expect(err).toBe("")
+        expect(code).toBe(0)
+        return out
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+
+    // Both daemon names report BUSY=1 for a live direct child.
+    for (const comm of ["opencode-worker", "opencode-link"]) {
+      expect(
+        await runWithFakeProc({
+          "100/comm": `${comm}\n`,
+          "100/task/100/children": "200 ",
+          "200/status": "Name:\tsh\nState:\tS (sleeping)\nPPid:\t100\n",
+        }),
+      ).toBe("BUSY=1\n")
+    }
+
+    // Unrelated daemons are ignored.
+    for (const comm of ["opencode", "opencode-other", "sshd"]) {
+      expect(
+        await runWithFakeProc({
+          "100/comm": `${comm}\n`,
+          "100/task/100/children": "200 ",
+          "200/status": "State:\tR (running)\nPPid:\t100\n",
+        }),
+      ).toBe("BUSY=0\n")
+    }
+
+    // Zombie and dead children do not count as busy.
+    expect(
+      await runWithFakeProc({
+        "100/comm": "opencode-link\n",
+        "100/task/100/children": "201 202 ",
+        "201/status": "State:\tZ (zombie)\nPPid:\t100\n",
+        "202/status": "State:\tX (dead)\nPPid:\t100\n",
+      }),
+    ).toBe("BUSY=0\n")
+
+    // The probe's own shell ($$) is excluded when directly spawned by opencode-link.
+    expect(
+      await runWithFakeProc(
+        {
+          "100/comm": "opencode-link\n",
+          "100/task/100/children": "",
+        },
+        { registerSelfUnder: "100" },
+      ),
+    ).toBe("BUSY=0\n")
+
+    // The probe's parent and grandparent are excluded.
+    const parentPid = String(process.pid)
+    const grandParentPid = process.pid === 4200 ? "4201" : "4200"
+    expect(
+      await runWithFakeProc({
+        "100/comm": "opencode-link\n",
+        "100/task/100/children": `${parentPid} ${grandParentPid} `,
+        [`${parentPid}/status`]: `State:\tS (sleeping)\nPPid:\t${grandParentPid}\n`,
+        [`${grandParentPid}/status`]: "State:\tS (sleeping)\nPPid:\t100\n",
+      }),
+    ).toBe("BUSY=0\n")
+
+    // A child forked by a secondary thread is seen even when the main thread only holds the probe chain.
+    expect(
+      await runWithFakeProc({
+        "100/comm": "opencode-link\n",
+        "100/task/100/children": `${parentPid}`,
+        "100/task/101/children": "300",
+        [`${parentPid}/status`]: "State:\tS (sleeping)\nPPid:\t100\n",
+        "300/status": "State:\tR (running)\nPPid:\t100\n",
+      }),
+    ).toBe("BUSY=1\n")
+
+    // Falls back to PPid scanning when task/*/children is absent.
+    expect(
+      await runWithFakeProc({
+        "100/comm": "opencode-link\n",
+        "300/status": "State:\tS (sleeping)\nPPid:\t100\n",
+      }),
+    ).toBe("BUSY=1\n")
+
+    // Idle opencode-worker does not hide a busy opencode-link.
+    expect(
+      await runWithFakeProc({
+        "100/comm": "opencode-worker\n",
+        "100/task/100/children": "",
+        "150/comm": "opencode-link\n",
+        "150/task/150/children": "300 ",
+        "300/status": "State:\tS (sleeping)\nPPid:\t150\n",
+      }),
+    ).toBe("BUSY=1\n")
+
+    // Non-Linux hosts stay a no-op even when procRoot exists.
+    expect(
+      await runWithFakeProc(
+        {
+          "100/comm": "opencode-link\n",
+          "100/task/100/children": "200 ",
+          "200/status": "State:\tR (running)\nPPid:\t100\n",
+        },
+        { uname: "Darwin" },
+      ),
+    ).toBe("BUSY=0\n")
   })
 
   test("alive and kill scripts are no-ops when nothing matches", async () => {

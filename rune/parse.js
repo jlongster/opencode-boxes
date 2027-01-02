@@ -296,6 +296,116 @@ function claimInlineSummary(claim) {
     return parts.join(" \u00b7 ");
 }
 
+// Matches OpenCode's `Machine.Name` (2..63 chars, lowercase DNS-like label, never `local`).
+const MACHINE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/;
+const PLATFORM_TOKEN_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
+
+/**
+ * Splits a device `platform` string (`"linux/x64"`, `"darwin/arm64"`, or OS-only
+ * `"linux"`) into `{ os, arch }`. Empty, malformed, and user-agent-like values
+ * are ignored.
+ */
+function parseDevicePlatform(value) {
+    if (typeof value !== "string") return {};
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return {};
+    const parts = trimmed.split("/");
+    if (parts.length > 2) return {};
+    const os = parts[0].trim();
+    if (!os || !PLATFORM_TOKEN_RE.test(os)) return {};
+    if (parts.length === 1) return { os };
+    const arch = parts[1].trim();
+    if (!arch) return { os };
+    if (!PLATFORM_TOKEN_RE.test(arch)) return {};
+    return { os, arch };
+}
+
+/**
+ * Maps a worker row of `/api/experimental/device` onto the legacy
+ * `/api/experimental/machine` shape. Clients, legacy token rows, and workers
+ * without a valid `workerName` return null (never falling back to the display
+ * `name` or opaque `dev_*` `id`).
+ */
+function deviceToMachine(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    if (value.legacy === true || value.capability !== "worker") return null;
+    const workerName = typeof value.workerName === "string" ? value.workerName.trim() : "";
+    if (!workerName || workerName === "local" || !MACHINE_NAME_RE.test(workerName)) return null;
+    const rawStatus =
+        value.status && typeof value.status === "object" && !Array.isArray(value.status)
+            ? value.status
+            : {};
+    const status = Object.assign({}, rawStatus);
+    const platform = parseDevicePlatform(value.platform);
+    if (platform.os && (typeof status.os !== "string" || status.os.trim().length === 0)) {
+        status.os = platform.os;
+    }
+    if (platform.arch && (typeof status.arch !== "string" || status.arch.trim().length === 0)) {
+        status.arch = platform.arch;
+    }
+    return { id: workerName, status };
+}
+
+/**
+ * Normalizes a response body from `/api/experimental/machine` or (when
+ * `fromDevices` is true) `/api/experimental/device` into `{ id, status }` rows
+ * for the direct polling path.
+ */
+function normalizePairedMachines(json, fromDevices) {
+    if (!json || typeof json !== "object") return [];
+    const listed = Array.isArray(json.data)
+        ? json.data
+        : Array.isArray(json)
+          ? json
+          : [];
+    const out = [];
+    for (let i = 0; i < listed.length; i++) {
+        const item = fromDevices ? deviceToMachine(listed[i]) : listed[i];
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        if (typeof item.id !== "string" || item.id.length === 0 || item.id === "local") continue;
+        const rawStatus =
+            item.status && typeof item.status === "object" && !Array.isArray(item.status)
+                ? item.status
+                : {};
+        const type =
+            rawStatus.type === "online" ||
+            rawStatus.type === "offline" ||
+            rawStatus.type === "unpaired" ||
+            rawStatus.type === "incompatible"
+                ? rawStatus.type
+                : "offline";
+        const status = { type };
+        if (typeof rawStatus.os === "string" && rawStatus.os.trim().length > 0) {
+            status.os = rawStatus.os.trim();
+        }
+        if (typeof rawStatus.arch === "string" && rawStatus.arch.trim().length > 0) {
+            status.arch = rawStatus.arch.trim();
+        }
+        if (typeof rawStatus.version === "string" && rawStatus.version.trim().length > 0) {
+            status.version = rawStatus.version.trim();
+        }
+        out.push({ id: item.id, status });
+    }
+    return out;
+}
+
+/**
+ * True when a `Server.RequestAsync` answer represents HTTP 404.
+ * Passing an explicit `timeout` routes GET through `plugin_request` so
+ * `res.status` is 404; older hosts that ignore `timeout` route GET through
+ * `get_text_ready`, which collapses HTTP errors to `status: 0` with a
+ * `WireError` message ending in `http status: 404`.
+ */
+function isNotFoundResponse(res) {
+    if (!res || typeof res !== "object") return false;
+    if (res.status === 404) return true;
+    return (
+        res.status === 0 &&
+        typeof res.error === "string" &&
+        /http status:\s*404\b/i.test(res.error)
+    );
+}
+
 module.exports = {
     MAX_BASELINE_AGE_MS,
     parseProbe,
@@ -307,4 +417,8 @@ module.exports = {
     normalizeClaims,
     summarizeFleet,
     claimInlineSummary,
+    parseDevicePlatform,
+    deviceToMachine,
+    normalizePairedMachines,
+    isNotFoundResponse,
 };

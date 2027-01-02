@@ -24,7 +24,7 @@ Add the plugin to your OpenCode config (`opencode.jsonc`):
 }
 ```
 
-Workers are the machines paired with your OpenCode server (`opencode machine add …`); work runs on them through machine paths such as `tools.shell({ workdir: "worker-1:~" })`.
+Workers are the machines paired with your OpenCode server (`opencode link`, or `opencode machine add …` on older servers); work runs on them through machine paths such as `tools.shell({ workdir: "worker-1:~" })`.
 
 ## Tests
 

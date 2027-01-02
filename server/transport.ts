@@ -292,18 +292,25 @@ export function createDefaultTransport(
 
     async listPairedMachines(): Promise<PairedMachineInfo[]> {
       try {
-        const res = await requestWithDiscovery(
+        let res = await requestWithDiscovery(
           discovery,
           fetchImpl,
           "/api/experimental/machine",
           { method: "GET" },
         )
+        // Newer servers replaced the machine routes with the unified device list.
+        const fromDevices = res.status === 404
+        if (fromDevices) {
+          res = await requestWithDiscovery(discovery, fetchImpl, "/api/experimental/device", {
+            method: "GET",
+          })
+        }
         if (!res.ok) return []
         const listed = payloadOf(res.json)
         if (!Array.isArray(listed)) return []
         const machines: PairedMachineInfo[] = []
         for (const item of listed) {
-          const machine = normalizeMachine(item)
+          const machine = normalizeMachine(fromDevices ? deviceToMachine(item) : item)
           if (machine) machines.push(machine)
         }
         return machines
@@ -710,16 +717,24 @@ printf 'KILLED=%s\\n' "$killed"`
 }
 
 /**
- * POSIX sh that prints `BUSY=1` when this Linux box's `opencode-worker` has a
- * live direct child besides this probe's own process chain (its shell, parent
- * and grandparent), and `BUSY=0` otherwise. Read-only, and a no-op off Linux.
+ * POSIX sh that prints `BUSY=1` when this Linux box's `opencode-link` or
+ * `opencode-worker` daemon has a live direct child besides this probe's own
+ * process chain (its shell, parent and grandparent), and `BUSY=0` otherwise.
+ * Read-only, and a no-op off Linux.
  *
- * Only legacy pre-reload leases use it: they carry no `OPENCODE_TASK_ID` and no
- * grace window, so without this check a reload would release a subagent run
+ * Only legacy pre-reload leases (and adopted pre-pick shells) use it: they carry
+ * no `OPENCODE_TASK_ID`, so without this check a reload would release a run
  * that is still executing.
  */
-export function buildLegacyWorkerBusyScript(): string {
-  return `if [ ! -d /proc ] || [ ! -r /proc/self/comm ]; then
+export function buildLegacyWorkerBusyScript(opts: { procRoot?: string } = {}): string {
+  const rawProcRoot = opts.procRoot ?? "/proc"
+  if (!rawProcRoot || rawProcRoot.includes("\0")) {
+    throw new Error("Invalid procRoot")
+  }
+  const procRoot = rawProcRoot.replace(/\/+$/, "") || "/"
+  const quotedProcRoot = "'" + procRoot.replace(/'/g, "'\\''") + "'"
+  return `proc_root=${quotedProcRoot}
+if [ ! -d "$proc_root" ] || [ ! -r "$proc_root/self/comm" ]; then
   printf 'BUSY=0\\n'
   exit 0
 fi
@@ -737,21 +752,34 @@ while [ "$chain_steps" -gt 0 ] && [ -n "$chain_pid" ] && [ "$chain_pid" != "0" ]
     *" $chain_pid "*) break ;;
   esac
   ancestors="$ancestors $chain_pid"
-  chain_pid=$(awk '/^PPid:/ { print $2; exit }' "/proc/$chain_pid/status" 2>/dev/null)
+  chain_pid=$(awk '/^PPid:/ { print $2; exit }' "$proc_root/$chain_pid/status" 2>/dev/null)
   chain_steps=$((chain_steps - 1))
 done
 
 busy=0
-for pid_dir in /proc/[0-9]*; do
+for pid_dir in "$proc_root"/[0-9]*; do
   [ -r "$pid_dir/comm" ] || continue
   comm=$(cat "$pid_dir/comm" 2>/dev/null) || continue
-  [ "$comm" = "opencode-worker" ] || continue
-  worker_pid=\${pid_dir#/proc/}
-  children=$(cat "$pid_dir/task/$worker_pid/children" 2>/dev/null)
+  case "$comm" in
+    opencode-worker|opencode-link) ;;
+    *) continue ;;
+  esac
+  worker_pid=\${pid_dir##*/}
+  # Read every thread's children file so a child forked off the main thread is
+  # still seen when the main thread only holds this probe's own shell.
+  children=""
+  for task_children in "$pid_dir"/task/[0-9]*/children; do
+    [ -r "$task_children" ] || continue
+    task_list=$(cat "$task_children" 2>/dev/null) || continue
+    case "$task_list" in
+      *[0-9]*) children="$children $task_list" ;;
+    esac
+  done
   if [ -z "$children" ]; then
     # Some kernels lack the children file; fall back to the parent field.
-    for candidate_dir in /proc/[0-9]*; do
-      candidate_pid=\${candidate_dir#/proc/}
+    for candidate_dir in "$proc_root"/[0-9]*; do
+      [ -r "$candidate_dir/status" ] || continue
+      candidate_pid=\${candidate_dir##*/}
       candidate_parent=$(awk '/^PPid:/ { print $2; exit }' "$candidate_dir/status" 2>/dev/null)
       [ "$candidate_parent" = "$worker_pid" ] || continue
       children="$children $candidate_pid"
@@ -763,7 +791,7 @@ for pid_dir in /proc/[0-9]*; do
     esac
     [ "$child_pid" = "$worker_pid" ] && continue
     # Zombies and dead tasks are not running anything.
-    child_state=$(awk '/^State:/ { print $2; exit }' "/proc/$child_pid/status" 2>/dev/null)
+    child_state=$(awk '/^State:/ { print $2; exit }' "$proc_root/$child_pid/status" 2>/dev/null)
     case "$child_state" in
       ""|Z|X) continue ;;
     esac
@@ -1091,13 +1119,62 @@ function responseMessage(res: JsonResponse, fallback: string): string {
   return fallback + " (HTTP " + res.status + ")"
 }
 
+// Matches OpenCode's `Machine.Name` (2..63 chars, lowercase DNS-like label, never `local`).
+const MACHINE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/
+const PLATFORM_TOKEN_RE = /^[A-Za-z][A-Za-z0-9_-]*$/
+
+/**
+ * Split a device `platform` string (`"linux/x64"`, `"darwin/arm64"`, or OS-only
+ * `"linux"`) into `{ os, arch }`. Empty, malformed, and user-agent-like values
+ * are ignored.
+ */
+function parseDevicePlatform(value: unknown): { os?: string; arch?: string } {
+  if (typeof value !== "string") return {}
+  const trimmed = value.trim()
+  if (!trimmed) return {}
+  const parts = trimmed.split("/")
+  if (parts.length > 2) return {}
+  const os = parts[0].trim()
+  if (!os || !PLATFORM_TOKEN_RE.test(os)) return {}
+  if (parts.length === 1) return { os }
+  const arch = parts[1].trim()
+  if (!arch) return { os }
+  if (!PLATFORM_TOKEN_RE.test(arch)) return {}
+  return { os, arch }
+}
+
+/**
+ * Map a worker row of `/api/experimental/device` onto the older machine shape.
+ * Clients, legacy token rows, and workers without a valid `workerName` map to
+ * null (never falling back to the display `name` or opaque `dev_*` `id`).
+ */
+function deviceToMachine(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const device = value as Record<string, unknown>
+  if (device.legacy === true || device.capability !== "worker") return null
+  const workerName = typeof device.workerName === "string" ? device.workerName.trim() : ""
+  if (!workerName || workerName === "local" || !MACHINE_NAME_RE.test(workerName)) return null
+  const status =
+    device.status && typeof device.status === "object" && !Array.isArray(device.status)
+      ? { ...(device.status as Record<string, unknown>) }
+      : {}
+  const platform = parseDevicePlatform(device.platform)
+  if (platform.os && (typeof status.os !== "string" || status.os.trim().length === 0)) {
+    status.os = platform.os
+  }
+  if (platform.arch && (typeof status.arch !== "string" || status.arch.trim().length === 0)) {
+    status.arch = platform.arch
+  }
+  return { id: workerName, status }
+}
+
 function normalizeMachine(value: unknown): PairedMachineInfo | null {
-  if (!value || typeof value !== "object") return null
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
   const item = value as Record<string, unknown>
-  if (typeof item.id !== "string" || item.id.length === 0) return null
+  if (typeof item.id !== "string" || item.id.length === 0 || item.id === "local") return null
 
   const rawStatus =
-    item.status && typeof item.status === "object"
+    item.status && typeof item.status === "object" && !Array.isArray(item.status)
       ? (item.status as Record<string, unknown>)
       : {}
   const type = rawStatus.type
@@ -1108,9 +1185,11 @@ function normalizeMachine(value: unknown): PairedMachineInfo | null {
         : "offline",
   }
 
-  if (typeof rawStatus.os === "string") status.os = rawStatus.os
-  if (typeof rawStatus.arch === "string") status.arch = rawStatus.arch
-  if (typeof rawStatus.version === "string") status.version = rawStatus.version
+  if (typeof rawStatus.os === "string" && rawStatus.os.trim().length > 0) status.os = rawStatus.os.trim()
+  if (typeof rawStatus.arch === "string" && rawStatus.arch.trim().length > 0) status.arch = rawStatus.arch.trim()
+  if (typeof rawStatus.version === "string" && rawStatus.version.trim().length > 0) {
+    status.version = rawStatus.version.trim()
+  }
 
   const connection = normalizeConnection(rawStatus.connection)
   if (connection) status.connection = connection
@@ -1121,17 +1200,17 @@ function normalizeMachine(value: unknown): PairedMachineInfo | null {
 function normalizeConnection(
   value: unknown,
 ): { type: string; route?: { path?: string; rtt?: number } } | undefined {
-  if (!value || typeof value !== "object") return undefined
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
   const raw = value as Record<string, unknown>
-  if (typeof raw.type !== "string") return undefined
+  if (typeof raw.type !== "string" || raw.type.length === 0) return undefined
 
   const connection: { type: string; route?: { path?: string; rtt?: number } } = {
     type: raw.type,
   }
-  if (raw.route && typeof raw.route === "object") {
+  if (raw.route && typeof raw.route === "object" && !Array.isArray(raw.route)) {
     const rawRoute = raw.route as Record<string, unknown>
     const route: { path?: string; rtt?: number } = {}
-    if (typeof rawRoute.path === "string") route.path = rawRoute.path
+    if (typeof rawRoute.path === "string" && rawRoute.path.length > 0) route.path = rawRoute.path
     if (typeof rawRoute.rtt === "number" && Number.isFinite(rawRoute.rtt)) {
       route.rtt = rawRoute.rtt
     }

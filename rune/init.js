@@ -11,6 +11,8 @@ const {
     claimInlineSummary,
     formatDuration,
     shortSessionId,
+    normalizePairedMachines,
+    isNotFoundResponse,
 } = require("./parse");
 const { WIDTH: GRAPH_WIDTH, HEIGHT: GRAPH_HEIGHT, createSparklineCache } = require("./sparkline");
 
@@ -20,6 +22,7 @@ const HISTORY_LIMIT = 240; // 1 hour at 15s
 const SPAN_MS = HISTORY_LIMIT * POLL_INTERVAL_MS;
 const SHELL_POLL_SEC = 0.15;
 const SHELL_TIMEOUT_MS = 10000;
+const LIST_TIMEOUT_SEC = 10;
 const OLD_SERVER_ERROR = "This server can't run commands on machines yet.";
 
 const RPC_SNAPSHOT = "/api/rpc/boxes/snapshot";
@@ -518,7 +521,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    /** The direct path: GET /api/experimental/machine, then one shell probe per online box. */
+    /** The direct path: GET /api/experimental/machine (or /device on 404), then one shell probe per online box. */
     async function pollServerDirect(srv) {
         if (!serverHostnames[srv.key] && (!srv.name || isTunnelName(srv.name) || srv.name.indexOf("://") !== -1)) {
             try {
@@ -555,24 +558,21 @@ module.exports = plugin.defineWindow((ctx) => {
         });
 
         try {
-            const res = await Server.RequestAsync("GET", "/api/experimental/machine", null, { server: srv.key });
-            if (res.ok && res.json) {
-                const listed = Array.isArray(res.json.data)
-                    ? res.json.data
-                    : Array.isArray(res.json)
-                      ? res.json
-                      : [];
+            // Pass an explicit timeout so Rune routes GET through plugin_request
+            // and preserves HTTP 404 instead of collapsing it to status 0.
+            const opts = { server: srv.key, timeout: LIST_TIMEOUT_SEC };
+            let res = await Server.RequestAsync("GET", "/api/experimental/machine", null, opts);
+            // Newer servers replaced the machine routes with the unified device list.
+            const fromDevices = (!res || !res.ok) && isNotFoundResponse(res);
+            if (fromDevices) {
+                res = await Server.RequestAsync("GET", "/api/experimental/device", null, opts);
+            }
+            if (res && res.ok && res.json) {
+                const listed = normalizePairedMachines(res.json, fromDevices);
                 for (let i = 0; i < listed.length; i++) {
                     const item = listed[i];
-                    if (!item || typeof item.id !== "string") continue;
-                    const st = item.status || {};
-                    const stType =
-                        st.type === "online" ||
-                        st.type === "offline" ||
-                        st.type === "unpaired" ||
-                        st.type === "incompatible"
-                            ? st.type
-                            : "offline";
+                    const st = item.status;
+                    const stType = st.type;
                     const key = srv.key + "/" + item.id;
                     const prev = machineByKey[key];
                     rows.push({
@@ -597,7 +597,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 }
             }
         } catch (_err) {
-            // If machines flag is off or listing fails, still probe the server itself.
+            // If machines/devices flag is off or listing fails, still probe the server itself.
         }
         return rows;
     }
