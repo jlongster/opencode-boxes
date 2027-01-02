@@ -166,7 +166,9 @@ export function createToolDefinitions(broker: FleetBroker) {
             /* the lease is released either way; a failed refresh just leaves old commits */
           }
         }
-        const result = { ok: task !== null, task: task ? compactTask(task) : null }
+        // A retry returns the original outcome without scheduling cleanup again.
+        const outcome = task ?? broker.db.getTask(id)
+        const result = { ok: outcome !== null, task: outcome ? compactTask(outcome) : null }
         return { output: result, content: JSON.stringify(result) }
       },
     },
@@ -269,14 +271,16 @@ export function createRpcHandlers(broker: FleetBroker) {
     run: async (input: any, context?: any) => broker.run(toRunRequest(input), { signal: callSignal(context) }),
     cancel_wait: async (input: any) => cancelWaits(broker, input, undefined),
     release: async (input: any) => {
-      const task = broker.release(String(input.task_id), {
+      const id = String(input.task_id)
+      const task = broker.release(id, {
         ...(input.status !== undefined ? { status: input.status } : {}),
         ...(input.error !== undefined ? { error: input.error } : {}),
       })
       // Rule 6: an explicit release also waits for the cleanup to finish so the
       // caller sees a box that is already safe to re-pick.
       if (task) await broker.cleanupTask?.(task.box_key, task.id).catch(() => false)
-      return { ok: task !== null, task }
+      const outcome = task ?? broker.db.getTask(id)
+      return { ok: outcome !== null, task: outcome }
     },
     drain: async (input: any) => {
       const box = broker.setState(String(input.key), input.state as BoxState)
