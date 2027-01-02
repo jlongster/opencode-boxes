@@ -163,15 +163,21 @@ The 15 s Tier A poll is what makes a box online and pickable, so a poller that s
   newest value it has seen (its own or the shared one). Every Tier A tick ends with `lastPollAtMs = now()` after
   `Promise.allSettled`, so one failing box cannot freeze the timestamp.
 - **Hot-reload forwarding.** `getSharedBroker()` hands out a live proxy that always resolves the process-global
-  registry's current broker for the database path. When a reload loads a new module generation it replaces that
-  entry and stops the old broker; older Locations keep working through the proxy instead of holding a stopped
-  broker that reads fresh SQLite but never polls. If the entry is disposed while a holder is still alive, the
-  next call lazily revives a fresh broker instead of leaving that Location with a dead poller.
-- **Cross-generation holders.** Each `getSharedBroker()` handle registers a symbol in a process-global holder set
-  for its database path, shared by every module generation. A generation swap replaces the entry without
-  resetting that set, so disposing a newer Location's handle keeps the shared poller alive while any older
-  Location still holds it; only the last holder across all generations stops and closes the broker. If an entry
-  is deleted out from under live holders, the next access revives a fresh generation.
+  registry's current broker for the database path. The module generation is keyed by a SHA-256 fingerprint of
+  `server/poller.ts` and its transitive local runtime imports (`Symbol.for`), so per-Location re-evaluations of
+  the same source revision share one live broker (preserving listeners, running shells, and in-flight state).
+  When a newer evaluation loads a changed source revision it replaces that entry and stops the old broker (an
+  earlier evaluation never downgrades a newer one, while a freshly evaluated rollback replaces it); older
+  Locations keep working through the proxy instead of holding a stopped broker that reads fresh SQLite but never
+  polls. If the entry is disposed while a holder is still alive, the next call lazily revives a fresh broker
+  instead of leaving that Location with a dead poller.
+- **Cross-generation holders and listeners.** Each `getSharedBroker()` handle registers a symbol in a
+  process-global holder set for its database path, shared by every module generation. A generation swap replaces
+  the entry without resetting that set, so disposing a newer Location's handle keeps the shared poller alive
+  while any older Location still holds it; only the last holder across all generations stops and closes the
+  broker. `onChange` listeners registered through the shared proxy are likewise tracked per database path: a
+  swap or revival detaches them from the old broker and attaches them to the live one, their original
+  unsubscribe callbacks remove them from whichever broker is live, and releasing the last holder clears them.
 - **Timer self-heal.** If anything stops a `poll: true` shared broker's timer while holders remain (a stale
   `stop()`, a disposed generation), the next broker access restarts it, so `boxes.list` / `boxes.pick` /
   `boxes.run` cannot be stranded on `poll_stall_reason: "poll timer stopped"`.

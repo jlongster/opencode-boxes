@@ -12,10 +12,11 @@
  * RPC layer only has to subscribe to onChange() to know when to re-broadcast.
  */
 
-import { randomBytes } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { createHash, randomBytes } from "node:crypto"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { homedir, hostname } from "node:os"
 import path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
 import { DEFAULT_PRUNE_BATCH_SIZE, FleetDb } from "./db.ts"
 import {
@@ -158,6 +159,10 @@ const DEFAULT_BOXES_FILE = path.join(homedir(), ".config/opencode/boxes.json")
 const SHARED_REGISTRY_KEY = "__opencodeMachinesBrokers"
 /** Key of the process-global cross-generation holder map (see `getSharedBroker`). */
 const SHARED_HOLDERS_KEY = "__opencodeMachinesHolders"
+/** Key of the process-global cross-generation `onChange` listener map (see `getSharedBroker`). */
+const SHARED_LISTENERS_KEY = "__opencodeMachinesListeners"
+/** Key of the process-global monotonic module-evaluation counter (prevents stale downgrades). */
+const SHARED_SEQ_KEY = "__opencodeMachinesBrokerSeq"
 
 /** One `shell.*` event from the host: created, exited or deleted. */
 export interface ShellEventInfo {
@@ -4655,8 +4660,16 @@ export interface SharedEntry {
   broker: FleetBroker
   refs: number
   gen?: symbol
+  /** Monotonic evaluation order of the module that installed `broker`. */
+  seq?: number
   /** The live proxy handed to this entry's holders (cached so its identity is stable). */
   proxy?: FleetBroker
+}
+
+interface SharedListenerState {
+  listeners: Set<() => void>
+  broker: FleetBroker | null
+  detach: (() => void) | null
 }
 
 function sharedRegistry(): Map<string, SharedEntry> {
@@ -4669,11 +4682,139 @@ function sharedRegistry(): Map<string, SharedEntry> {
   return registry
 }
 
+function sharedListenersMap(): Map<string, SharedListenerState> {
+  const globalObject = globalThis as unknown as Record<string, unknown>
+  let listeners = globalObject[SHARED_LISTENERS_KEY] as Map<string, SharedListenerState> | undefined
+  if (!listeners) {
+    listeners = new Map<string, SharedListenerState>()
+    globalObject[SHARED_LISTENERS_KEY] = listeners
+  }
+  return listeners
+}
+
+function sharedListeners(key: string): SharedListenerState {
+  const all = sharedListenersMap()
+  let state = all.get(key)
+  if (!state) {
+    state = { listeners: new Set<() => void>(), broker: null, detach: null }
+    all.set(key, state)
+  }
+  return state
+}
+
+function detachSharedListeners(state: SharedListenerState): void {
+  const detach = state.detach
+  state.detach = null
+  state.broker = null
+  if (!detach) return
+  try {
+    detach()
+  } catch {
+    // Ignore errors from a stopped or already-disposed broker.
+  }
+}
+
+/**
+ * Keep the single forwarding subscription for `key` attached to whichever
+ * broker is currently live, moving every Location's `onChange` listener off a
+ * superseded broker onto its replacement (or a revived broker).
+ */
+function syncSharedListeners(key: string, broker: FleetBroker | null): void {
+  const state = sharedListenersMap().get(key)
+  if (!state) return
+  if (!broker || state.listeners.size === 0) {
+    detachSharedListeners(state)
+    return
+  }
+  if (state.broker === broker) return
+  detachSharedListeners(state)
+  const forward = () => {
+    for (const listener of [...state.listeners]) {
+      try {
+        listener()
+      } catch {
+        // A broken subscriber must never stop the poller.
+      }
+    }
+  }
+  state.detach = broker.onChange(forward)
+  state.broker = broker
+}
+
+function clearSharedListeners(key: string): void {
+  const all = sharedListenersMap()
+  const state = all.get(key)
+  if (!state) return
+  all.delete(key)
+  detachSharedListeners(state)
+  state.listeners.clear()
+}
+
+/**
+ * Fingerprint `poller.ts` and its transitive local runtime imports so
+ * per-Location re-evaluations of the same source revision (cache eviction or
+ * reload query strings) resolve the same generation symbol and share one live
+ * broker, while any edit to the broker or its local dependencies produces a
+ * new symbol and triggers an upgrade. Falls back to a unique symbol when the
+ * source graph cannot be read so an unknown revision is never falsely shared.
+ */
+function computeModuleGen(): symbol {
+  try {
+    if (!import.meta.url.startsWith("file:")) return Symbol("opencode-machines-broker-gen")
+    const root = realpathSync(fileURLToPath(import.meta.url))
+    const rootDir = path.dirname(root)
+    const seen = new Map<string, Uint8Array>()
+    const visit = (file: string): void => {
+      if (seen.has(file)) return
+      const content = readFileSync(file)
+      seen.set(file, content)
+      if (!/\.[cm]?[jt]sx?$/.test(file)) return
+      const loader = file.endsWith("tsx")
+        ? "tsx"
+        : file.endsWith("jsx")
+          ? "jsx"
+          : /\.[cm]?ts$/.test(file)
+            ? "ts"
+            : "js"
+      const imports = new Bun.Transpiler({ loader, target: "bun" }).scanImports(content)
+      for (const item of imports) {
+        if (!item.path.startsWith("./") && !item.path.startsWith("../")) continue
+        const target = fileURLToPath(new URL(item.path, pathToFileURL(file)))
+        if (path.relative(rootDir, target).split(path.sep).includes("node_modules")) continue
+        const resolved = Bun.resolveSync(target, path.dirname(file))
+        if (path.relative(rootDir, resolved).split(path.sep).includes("node_modules")) continue
+        visit(resolved)
+      }
+    }
+    visit(root)
+    const hash = createHash("sha256")
+    const entries = [...seen.entries()]
+      .map(([file, content]) => [path.relative(rootDir, file), content] as const)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    for (const [rel, content] of entries) {
+      hash.update(rel + "\0" + content.byteLength + "\0")
+      hash.update(content)
+    }
+    return Symbol.for("opencode-machines-broker-gen:" + hash.digest("hex"))
+  } catch {
+    return Symbol("opencode-machines-broker-gen")
+  }
+}
+
+function nextModuleSeq(): number {
+  const globalObject = globalThis as unknown as Record<string, unknown>
+  const current = typeof globalObject[SHARED_SEQ_KEY] === "number" ? (globalObject[SHARED_SEQ_KEY] as number) : 0
+  const next = current + 1
+  globalObject[SHARED_SEQ_KEY] = next
+  return next
+}
+
 /**
  * One broker (and one SQLite connection) per database path, reference-counted
  * so every OpenCode project Location can hold it and the last one closes it.
  */
-const MODULE_GEN = Symbol("opencode-machines-broker-gen")
+const MODULE_GEN = computeModuleGen()
+const MODULE_SEQ = nextModuleSeq()
 
 /**
  * @internal Test-only: the process-global registry, so a unit test can
@@ -4690,8 +4831,9 @@ function installSharedEntry(
 ): SharedEntry {
   const broker = createBroker(opts)
   broker.start()
-  const entry: SharedEntry = { broker, refs: 0, gen: MODULE_GEN }
+  const entry: SharedEntry = { broker, refs: 0, gen: MODULE_GEN, seq: MODULE_SEQ }
   registry.set(key, entry)
+  syncSharedListeners(key, broker)
   return entry
 }
 
@@ -4707,6 +4849,7 @@ function installSharedEntry(
 function createLiveBrokerProxy(
   current: () => FleetBroker,
   replacement?: (previous: FleetBroker) => FleetBroker | null,
+  onChange?: (listener: () => void) => () => void,
 ): FleetBroker {
   const cancelDetachedOnAbort = (broker: FleetBroker, waitId: string): void => {
     try {
@@ -4795,6 +4938,7 @@ function createLiveBrokerProxy(
     get(_target, property) {
       if (replacement && property === "pickOrWait") return forwardPickOrWait
       if (replacement && property === "run") return forwardRun
+      if (onChange && property === "onChange") return onChange
       const broker = current()
       const value = Reflect.get(broker as object, property, broker)
       // Bind methods to the real broker so `this` never points at the proxy.
@@ -4853,13 +4997,27 @@ export function getSharedBroker(opts?: PluginOptions): { broker: FleetBroker; re
   holders.add(holder)
 
   let entry = registry.get(key)
-  if (!entry || entry.gen !== MODULE_GEN) {
-    if (entry) {
-      // A newer module generation takes the entry over, but the holders of the
-      // older generation stay counted: drop only the timers, never the refs.
-      try { entry.broker.stop() } catch {}
+  if (!entry || (entry.gen !== MODULE_GEN && (entry.seq === undefined || MODULE_SEQ >= entry.seq))) {
+    const previous = entry
+    try {
+      if (previous) {
+        // A newer module generation takes the entry over, but the holders of the
+        // older generation stay counted: drop only the timers, never the refs.
+        try { previous.broker.stop() } catch {}
+      }
+      entry = installSharedEntry(registry, key, opts)
+    } catch (error) {
+      holders.delete(holder)
+      if (holders.size === 0) {
+        const allHolders = sharedHoldersMap()
+        if (allHolders.get(key) === holders) allHolders.delete(key)
+      } else if (previous && registry.get(key) === previous) {
+        try { previous.broker.start() } catch {}
+      }
+      throw error
     }
-    entry = installSharedEntry(registry, key, opts)
+  } else {
+    syncSharedListeners(key, entry.broker)
   }
   // The registry refcount is the process-wide holder count, not one generation's.
   entry.refs = holders.size
@@ -4873,6 +5031,7 @@ export function getSharedBroker(opts?: PluginOptions): { broker: FleetBroker; re
     const current = registry.get(key)
     if (current) {
       lastKnownBroker = current.broker
+      if (active) syncSharedListeners(key, current.broker)
       // A still-live holder must never be stranded on a stopped poll timer:
       // anything (a stale stop(), a disposed generation) can stop it, so the
       // next access restarts a poll:true broker.
@@ -4905,7 +5064,25 @@ export function getSharedBroker(opts?: PluginOptions): { broker: FleetBroker; re
     return next === previous ? null : next
   }
 
-  const broker = entry.proxy ?? (entry.proxy = createLiveBrokerProxy(currentBroker, replacementBroker))
+  const subscribeChange = (listener: () => void): (() => void) => {
+    if (holders.size === 0) return lastKnownBroker.onChange(listener)
+    const target = currentBroker()
+    const state = sharedListeners(key)
+    state.listeners.add(listener)
+    syncSharedListeners(key, target)
+    let removed = false
+    return () => {
+      if (removed) return
+      removed = true
+      state.listeners.delete(listener)
+      if (state.listeners.size > 0) return
+      detachSharedListeners(state)
+      const all = sharedListenersMap()
+      if (all.get(key) === state) all.delete(key)
+    }
+  }
+
+  const broker = entry.proxy ?? (entry.proxy = createLiveBrokerProxy(currentBroker, replacementBroker, subscribeChange))
   return {
     broker,
     releaseRef(): void {
@@ -4920,6 +5097,7 @@ export function getSharedBroker(opts?: PluginOptions): { broker: FleetBroker; re
         if (holders.size > 0) return
         registry.delete(key)
         lastKnownBroker = current.broker
+        clearSharedListeners(key)
         try { current.broker.stop() } catch {}
         try {
           current.broker.db.close()
@@ -4927,7 +5105,11 @@ export function getSharedBroker(opts?: PluginOptions): { broker: FleetBroker; re
           // Already closed by the owner.
         }
       }
-      if (holders.size === 0) sharedHoldersMap().delete(key)
+      if (holders.size === 0) {
+        clearSharedListeners(key)
+        const allHolders = sharedHoldersMap()
+        if (allHolders.get(key) === holders) allHolders.delete(key)
+      }
     },
   }
 }
