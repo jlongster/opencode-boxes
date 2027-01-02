@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
@@ -805,13 +805,9 @@ describe("task lifecycle scripts", () => {
       const root = mkdtempSync(join(tmpdir(), "boxes-proc-"))
       try {
         const procRoot = join(root, "proc")
-        const binDir = join(root, "bin")
         mkdirSync(join(procRoot, "self"), { recursive: true })
-        mkdirSync(binDir, { recursive: true })
         writeFileSync(join(procRoot, "self", "comm"), "sh\n")
-        const unamePath = join(binDir, "uname")
-        writeFileSync(unamePath, `#!/bin/sh\nprintf '%s\\n' '${opts.uname ?? "Linux"}'\n`)
-        chmodSync(unamePath, 0o755)
+
 
         for (const [rel, content] of Object.entries(files)) {
           const full = join(procRoot, rel)
@@ -819,7 +815,7 @@ describe("task lifecycle scripts", () => {
           writeFileSync(full, content)
         }
 
-        const script = buildLegacyWorkerBusyScript({ procRoot })
+        const script = `uname() { echo ${opts.uname ?? "Linux"}; }\n` + buildLegacyWorkerBusyScript({ procRoot })
         const argv = opts.registerSelfUnder
           ? [
               "/bin/sh",
@@ -834,7 +830,7 @@ describe("task lifecycle scripts", () => {
         const proc = Bun.spawn(argv, {
           stdout: "pipe",
           stderr: "pipe",
-          env: { ...process.env, PATH: `${binDir}:/usr/bin:/bin` },
+          env: { ...process.env, PATH: "/usr/bin:/bin" },
         })
         const [out, err, code] = await Promise.all([
           new Response(proc.stdout).text(),

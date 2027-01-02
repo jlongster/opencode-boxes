@@ -743,6 +743,13 @@ if [ "$(uname -s 2>/dev/null)" != "Linux" ]; then
   exit 0
 fi
 
+# Avoid spawning one process per pid or thread on busy hosts.
+read_status_field() {
+  field_value=""
+  while read -r key value rest; do
+    if [ "$key" = "$2" ]; then field_value=$value; break; fi
+  done 2>/dev/null < "$1" || :
+}
 # Our own process chain: this probe, its parent, and its grandparent.
 ancestors="$$"
 chain_pid=$PPID
@@ -752,14 +759,15 @@ while [ "$chain_steps" -gt 0 ] && [ -n "$chain_pid" ] && [ "$chain_pid" != "0" ]
     *" $chain_pid "*) break ;;
   esac
   ancestors="$ancestors $chain_pid"
-  chain_pid=$(awk '/^PPid:/ { print $2; exit }' "$proc_root/$chain_pid/status" 2>/dev/null)
+  read_status_field "$proc_root/$chain_pid/status" PPid:
+  chain_pid=$field_value
   chain_steps=$((chain_steps - 1))
 done
 
 busy=0
 for pid_dir in "$proc_root"/[0-9]*; do
   [ -r "$pid_dir/comm" ] || continue
-  comm=$(cat "$pid_dir/comm" 2>/dev/null) || continue
+  IFS= read -r comm 2>/dev/null < "$pid_dir/comm" || [ -n "$comm" ] || continue
   case "$comm" in
     opencode-worker|opencode-link) ;;
     *) continue ;;
@@ -770,7 +778,8 @@ for pid_dir in "$proc_root"/[0-9]*; do
   children=""
   for task_children in "$pid_dir"/task/[0-9]*/children; do
     [ -r "$task_children" ] || continue
-    task_list=$(cat "$task_children" 2>/dev/null) || continue
+    task_list=""
+    IFS= read -r task_list 2>/dev/null < "$task_children" || :
     case "$task_list" in
       *[0-9]*) children="$children $task_list" ;;
     esac
@@ -780,7 +789,8 @@ for pid_dir in "$proc_root"/[0-9]*; do
     for candidate_dir in "$proc_root"/[0-9]*; do
       [ -r "$candidate_dir/status" ] || continue
       candidate_pid=\${candidate_dir##*/}
-      candidate_parent=$(awk '/^PPid:/ { print $2; exit }' "$candidate_dir/status" 2>/dev/null)
+      read_status_field "$candidate_dir/status" PPid:
+      candidate_parent=$field_value
       [ "$candidate_parent" = "$worker_pid" ] || continue
       children="$children $candidate_pid"
     done
@@ -791,7 +801,8 @@ for pid_dir in "$proc_root"/[0-9]*; do
     esac
     [ "$child_pid" = "$worker_pid" ] && continue
     # Zombies and dead tasks are not running anything.
-    child_state=$(awk '/^State:/ { print $2; exit }' "$proc_root/$child_pid/status" 2>/dev/null)
+    read_status_field "$proc_root/$child_pid/status" State:
+    child_state=$field_value
     case "$child_state" in
       ""|Z|X) continue ;;
     esac
