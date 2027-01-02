@@ -21,6 +21,10 @@ export const BoxesRpc = {
         type: "object",
         properties: {
           history_limit: { type: "number", description: "Load samples to include per box (default 240)." },
+          stats_window_hours: {
+            type: "number",
+            description: "Lookback window in hours for queue wait and claim/idle sizing stats (default 24, max 168, 0 for live only).",
+          },
         },
         additionalProperties: false,
       },
@@ -104,7 +108,9 @@ export const BoxesRpc = {
           box: { type: "string", description: "Pin to a worker box key; the master is still refused." },
           grace_sec: {
             type: "number",
-            description: "Grace window in seconds between commands after the last shell exits (default 900).",
+            description:
+              "Grace window in seconds between commands after the last shell exits (default 900). " +
+              "Safety net only; still call boxes.release explicitly when the workflow ends.",
           },
           claim_key: { type: "string" },
           dry_run: { type: "boolean" },
@@ -124,6 +130,12 @@ export const BoxesRpc = {
           wait_ms: {
             type: "number",
             description: "Alias for queue_wait_ms on pick (boxes.run uses wait_ms for the command-exit wait).",
+          },
+          wait_id: {
+            type: "string",
+            description:
+              "Resume an existing wait ticket (from a retryable broker-stopped result) with the same placement " +
+              "parameters; fails without claiming or enqueueing fresh if the ticket is no longer active.",
           },
         },
         additionalProperties: false,
@@ -188,6 +200,12 @@ export const BoxesRpc = {
           queue_wait_ms: {
             type: "number",
             description: "Queue wait in ms (default 300000 with queue, max 1800000).",
+          },
+          wait_id: {
+            type: "string",
+            description:
+              "Resume an existing wait ticket (from a retryable broker-stopped result) with the same placement " +
+              "parameters; fails without claiming or enqueueing fresh if the ticket is no longer active.",
           },
         },
         required: ["command"],

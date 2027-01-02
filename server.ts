@@ -22,12 +22,14 @@ import type {
   TaskRow,
 } from "./server/types.ts"
 import { BoxesRpc } from "./server/rpc.ts"
-import { classifyBoxSize } from "./server/types.ts"
+import { TASK_RETENTION_MS, classifyBoxSize } from "./server/types.ts"
 
 const NAMESPACE = "boxes"
 const NAMESPACE_DESCRIPTION =
   "Track registered worker boxes, live load, active task leases, and checked-out git repos/commits. " +
-  "Never assigns tasks to the master box."
+  "Never assigns tasks to the master box. Prefer boxes.run for standalone commands (it releases the lease " +
+  "immediately on exit); use boxes.pick only for multi-step manual workflows and call boxes.release " +
+  "explicitly as soon as the workflow ends."
 const CHANGE_DEBOUNCE_MS = 250
 
 export type { FleetBroker }
@@ -39,19 +41,24 @@ export function createToolDefinitions(broker: FleetBroker) {
       name: "list",
       description:
         "One owner view of every box: live status, connection, load, free RAM, needs_clean, active claims " +
-        "(owner session and title, kind, idleness, hung) and the fair waiting queue. " +
+        "(owner session and title, kind, lease_kind, claimed_sec, idle_sec, grace_remaining_sec, hung), " +
+        "the fair waiting queue, and queue wait and claim/idle sizing stats (overall and by size). " +
         "Leases have no heartbeats: one lasts while the owner's or a subagent's shells, or OPENCODE_TASK_ID processes, run.",
       options: { namespace: NAMESPACE, codemode: true },
       input: {
         type: "object",
         properties: {
           history_limit: { type: "number", description: "Load samples to include per box (default 240, 0 for none)." },
+          stats_window_hours: {
+            type: "number",
+            description: "Lookback window in hours for queue wait and claim/idle sizing stats (default 24, max 168, 0 for live only).",
+          },
         },
         additionalProperties: false,
       },
       output: { type: "object" },
       execute: async (input: any) => {
-        const result = await listBoxes(broker, input?.history_limit)
+        const result = await listBoxes(broker, input?.history_limit, input?.stats_window_hours)
         return { output: result, content: JSON.stringify(result) }
       },
     },
@@ -73,14 +80,22 @@ export function createToolDefinitions(broker: FleetBroker) {
     {
       name: "pick",
       description:
-        "Atomically pick and claim the fastest non-master worker box for the given repos; never selects the master. " +
+        "Atomically pick and claim the fastest non-master worker box for a manual multi-step workflow " +
+        "(several commands or background processes that must persist across commands); never selects the master. " +
+        "Prefer boxes.run instead for a standalone command: boxes.run releases immediately on exit with no idle " +
+        "grace hold. When using boxes.pick, always call boxes.release explicitly as soon as the workflow " +
+        "finishes, fails, or is cancelled rather than leaving the box idle through the 15-minute grace window " +
+        "(which is only a safety net between commands). " +
         "No heartbeat is needed: the lease is held automatically while the owner's or a subagent's shells, or " +
-        "OPENCODE_TASK_ID processes, run, and released after a 15-minute grace (boxes.run releases immediately). " +
+        "OPENCODE_TASK_ID processes, run, and released after a 15-minute grace once idle. " +
         "Long work (kind hunt/long/campaign/fuzz/soak/benchmark, long: true, or est_duration_min >= 15) leaves the " +
         "reserved free workers for short work. Pass queue: true (or queue_wait_ms, alias wait_ms) to wait in the " +
         "fair queue instead of failing when no box is free. The wait ends when the call is aborted (its job " +
         "cancelled) or withdrawn with boxes.cancel_wait; a queued pick pinned with box waits for that box only, " +
-        "even while others are free. Use dry_run to inspect the ranking without claiming. " +
+        "even while others are free. If a broker reload stops a queued wait before claiming, it returns " +
+        "ok: false, retryable: true with wait_id and retry_until_ms; retry before retry_until_ms with the same " +
+        "placement parameters and wait_id (or the same claim_key, which also survives a hard restart) to keep " +
+        "your queue position. Use dry_run to inspect the ranking without claiming. " +
         "A pinned pick (box: \"worker-1\") whose size or est_cores/est_ram_mb exceeds that box's hardware fails " +
         "fast and is never queued: it returns ok: false, unsatisfiable: true, and a reason naming the box's real " +
         "cores and RAM. " +
@@ -113,10 +128,17 @@ export function createToolDefinitions(broker: FleetBroker) {
     {
       name: "run",
       description:
-        "Pick a worker box, start a shell command there, and briefly wait for short commands. " +
-        "Returns exit code and an output tail when it finishes, or the running shell id and task id. " +
+        "Preferred for standalone commands (a single build, test, check, or script): pick a worker box, start a " +
+        "shell command there, briefly wait for short commands, and release the lease immediately when the shell " +
+        "exits (no idle grace window; no manual boxes.release needed unless stopping early or clearing a hung run). " +
+        "Use boxes.pick only when multiple commands or background processes must share one lease. " +
+        "Returns exit code and an output tail when it finishes, or the running shell id and task id (still " +
+        "released automatically when that shell exits). " +
         "wait_ms is the command-exit wait; queue / queue_wait_ms wait in the fair queue for a box, and " +
         "long / est_duration_min mark long work that leaves reserved capacity for short work. " +
+        "If a broker reload stops a queued wait before claiming a box or starting a shell, it returns " +
+        "ok: false, retryable: true with wait_id and retry_until_ms; retry before retry_until_ms with the same " +
+        "placement parameters and wait_id (or the same claim_key) to keep your queue position. " +
         "A pinned run whose size or est_cores/est_ram_mb exceeds the pinned box's hardware fails fast " +
         "(ok: false, unsatisfiable: true, never queued) with the box's real cores and RAM. " +
         "size defaults to \"small\" (4 vCPU, 8 GB): agent edits, light tests, docs, single renders. Ask for " +
@@ -141,7 +163,10 @@ export function createToolDefinitions(broker: FleetBroker) {
     {
       name: "release",
       description:
-        "Release a claimed task as done, failed, or cancelled, then refresh the git commits on that box.",
+        "Release a claimed task as done, failed, or cancelled, then refresh the git commits on that box. " +
+        "Always call this explicitly as soon as a manual boxes.pick workflow finishes, fails, or is abandoned " +
+        "so the box is cleaned and freed immediately instead of sitting idle through the 15-minute grace window. " +
+        "Also accepts a queued wait id (wait_…) to withdraw it.",
       options: { namespace: NAMESPACE, codemode: true },
       input: BoxesRpc.methods.release.input,
       output: { type: "object" },
@@ -251,10 +276,12 @@ export function createToolDefinitions(broker: FleetBroker) {
 /** The ten RPC handlers, one per `BoxesRpc.methods` entry. */
 export function createRpcHandlers(broker: FleetBroker) {
   return {
-    snapshot: async (input: any) =>
-      typeof broker.snapshotWithTitles === "function"
-        ? broker.snapshotWithTitles(input?.history_limit)
-        : broker.getSnapshot(input?.history_limit),
+    snapshot: async (input: any) => {
+      const statsWindowMs = toStatsWindowMs(input?.stats_window_hours)
+      return typeof broker.snapshotWithTitles === "function"
+        ? broker.snapshotWithTitles(input?.history_limit, statsWindowMs)
+        : broker.getSnapshot(input?.history_limit, statsWindowMs)
+    },
     register: async (input: any) => broker.register(toRegisterInput(input)),
     remove: async (input: any) => ({ removed: broker.remove(String(input.key)) }),
     pick: async (input: any, context?: any) => {
@@ -272,6 +299,10 @@ export function createRpcHandlers(broker: FleetBroker) {
     cancel_wait: async (input: any) => cancelWaits(broker, input, undefined),
     release: async (input: any) => {
       const id = String(input.task_id)
+      if (id.startsWith("wait_") && typeof broker.cancelWait === "function") {
+        const withdrawn = broker.cancelWait({ id })
+        return { ok: withdrawn.length > 0, task: null, withdrawn }
+      }
       const task = broker.release(id, {
         ...(input.status !== undefined ? { status: input.status } : {}),
         ...(input.error !== undefined ? { error: input.error } : {}),
@@ -314,6 +345,146 @@ export function parseWorkdirBoxKey(workdir: string): string | undefined {
   return key
 }
 
+const MACHINE_NAME_RE = /^[a-z][a-z0-9-]{1,62}$/
+const ROOTED_MACHINE_PATH_RE = /^(?:\/|~(?:$|[\\/])|[A-Za-z]:[\\/])/
+const PATCH_ADD = "*** Add File: "
+const PATCH_DELETE = "*** Delete File: "
+const PATCH_UPDATE = "*** Update File: "
+const PATCH_MOVE = "*** Move to: "
+const MAX_TRACKED_HOOK_CALLS = 1_000
+
+/**
+ * Machine prefix of an OpenCode file path (`worker-1:/work/a`, `worker-1:~/a`,
+ * `win-1:C:\a`), matching OpenCode's `parseMachinePath` / `EnvironmentPath.parse`.
+ * Excludes `local:`, workspace ids (`wrk_...`), URLs, UNC/device paths, bare
+ * Windows drives, and unrooted relative paths such as `foo:bar.txt`.
+ */
+export function parseMachinePathBoxKey(value: string): string | undefined {
+  if (typeof value !== "string") return undefined
+  const colon = value.indexOf(":")
+  if (colon <= 1) return undefined
+  const machine = value.slice(0, colon)
+  const rest = value.slice(colon + 1)
+  if (machine === "local" || /^[\\/]{2}/.test(rest)) return undefined
+  if (!MACHINE_NAME_RE.test(machine) || !ROOTED_MACHINE_PATH_RE.test(rest)) return undefined
+  return machine
+}
+
+/**
+ * Target file paths inside an OpenCode `patch` tool payload, including optional
+ * `*** Move to:` destinations. Only column-0 headers inside `*** Begin Patch`
+ * ... `*** End Patch` are read so diff lines (` `, `+`, `-`) never match.
+ */
+function extractPatchPaths(patchText: string): string[] {
+  const paths: string[] = []
+  let inPatch = false
+  let expectMove = false
+  for (const rawLine of patchText.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
+    const trimmedEnd = line.trimEnd()
+    if (!inPatch) {
+      if (line.trim() === "*** Begin Patch") inPatch = true
+      continue
+    }
+    if (trimmedEnd === "*** End Patch") break
+    if (expectMove) {
+      if (trimmedEnd === "*** End of File") continue
+      expectMove = false
+      if (trimmedEnd.startsWith(PATCH_MOVE)) {
+        const movePath = trimmedEnd.slice(PATCH_MOVE.length).trim()
+        if (movePath) paths.push(movePath)
+        continue
+      }
+    }
+    if (trimmedEnd.startsWith(PATCH_ADD)) {
+      const target = trimmedEnd.slice(PATCH_ADD.length).trim()
+      if (target) paths.push(target)
+    } else if (trimmedEnd.startsWith(PATCH_DELETE)) {
+      const target = trimmedEnd.slice(PATCH_DELETE.length).trim()
+      if (target) paths.push(target)
+    } else if (trimmedEnd.startsWith(PATCH_UPDATE)) {
+      const target = trimmedEnd.slice(PATCH_UPDATE.length).trim()
+      if (target) paths.push(target)
+      expectMove = true
+    }
+  }
+  return paths
+}
+
+/**
+ * Whether `event.tool` names a remote file/transfer tool tracked for manual
+ * lease activity. OpenCode passes the effective name `machine_copy` for Code
+ * Mode and direct calls, and the raw qualified name `machine.copy` to
+ * `execute.before` when a Code Mode tool is called at the top level.
+ */
+export function isRemoteActivityTool(tool: unknown): boolean {
+  return (
+    tool === "edit" ||
+    tool === "write" ||
+    tool === "patch" ||
+    tool === "machine_copy" ||
+    tool === "machine.copy"
+  )
+}
+
+/**
+ * Unique non-local worker box keys targeted by `edit`, `write`, `patch`, or
+ * `machine.copy` (both `from` and `to` endpoints, and every patch hunk path
+ * plus `Move to` destination).
+ */
+export function extractRemoteToolBoxKeys(tool: unknown, input: unknown): string[] {
+  if (!isRemoteActivityTool(tool) || !input || typeof input !== "object") return []
+  const record = input as Record<string, unknown>
+  let candidates: unknown[]
+  if (tool === "edit" || tool === "write") {
+    candidates = [record.path]
+  } else if (tool === "patch") {
+    candidates = typeof record.patchText === "string" ? extractPatchPaths(record.patchText) : []
+  } else {
+    candidates = [record.from, record.to]
+  }
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue
+    const key = parseMachinePathBoxKey(candidate)
+    if (key) seen.add(key)
+  }
+  return [...seen]
+}
+
+function toHookDisposer(subscription: any): (() => Promise<void> | void) | null {
+  if (typeof subscription === "function") return subscription
+  if (subscription && typeof subscription.dispose === "function") {
+    return () => subscription.dispose()
+  }
+  if (subscription && typeof subscription.unsubscribe === "function") {
+    return () => subscription.unsubscribe()
+  }
+  return null
+}
+
+function trackBounded(set: Set<string>, id: string): void {
+  set.delete(id)
+  set.add(id)
+  while (set.size > MAX_TRACKED_HOOK_CALLS) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
+}
+
+async function scopeShellBefore(event: any, hookContext: any, ctx: any, broker: FleetBroker): Promise<void> {
+  const workdir = event.input?.workdir
+  const command = event.input?.command
+  if (typeof workdir !== "string" || typeof command !== "string") return
+  const boxKey = parseWorkdirBoxKey(workdir)
+  if (!boxKey) return
+  if (typeof broker.wrapShellCommandForSession !== "function") return
+  const context = hookContext ?? event.context ?? ctx
+  const sessionID = event.sessionID ?? context?.sessionID
+  event.input.command = await broker.wrapShellCommandForSession(boxKey, sessionID, command)
+}
+
 /**
  * Scope plain `tools.shell({ workdir: "worker-N:..." })` commands to the
  * active manual claim's task, so a picked lease's cgroup/Docker labels cover
@@ -326,27 +497,168 @@ export function registerShellCommandHook(ctx: any, broker: FleetBroker): (() => 
     const subscription: any = ctx.tool.hook("execute.before", async (event: any, hookContext?: any) => {
       try {
         if (!event || event.tool !== "shell") return
-        const workdir = event.input?.workdir
-        const command = event.input?.command
-        if (typeof workdir !== "string" || typeof command !== "string") return
-        const boxKey = parseWorkdirBoxKey(workdir)
-        if (!boxKey) return
-        if (typeof broker.wrapShellCommandForSession !== "function") return
-        const context = hookContext ?? event.context ?? ctx
-        const sessionID = event.sessionID ?? context?.sessionID
-        event.input.command = await broker.wrapShellCommandForSession(boxKey, sessionID, command)
+        await scopeShellBefore(event, hookContext, ctx, broker)
       } catch (error) {
         warn(`couldn't scope a shell command: ${error}`)
       }
     })
-    if (typeof subscription === "function") return subscription
-    if (subscription && typeof subscription.unsubscribe === "function") {
-      return () => subscription.unsubscribe()
+    if (subscription && typeof subscription.then === "function") {
+      return () => {
+        void Promise.resolve(subscription)
+          .then((resolved) => toHookDisposer(resolved)?.())
+          .catch(() => {})
+      }
     }
-    return null
+    const dispose = toHookDisposer(subscription)
+    return dispose
+      ? () => {
+          void Promise.resolve(dispose()).catch(() => {})
+        }
+      : null
   } catch (error) {
     warn(`couldn't hook execute.before: ${error}`)
     return null
+  }
+}
+
+/**
+ * Register the OpenCode V2 `execute.before` and `execute.after` tool hooks
+ * (awaiting `Promise<{ dispose }>` registrations as well as sync disposers):
+ * - scopes remote `shell` calls to the active manual lease's task slice;
+ * - tracks remote `edit`, `write`, `patch`, and `machine.copy` calls (both
+ *   endpoints) so matching manual leases stay held while in flight and refresh
+ *   their grace window on start, completion, and error.
+ *
+ * `execute.after` is registered first; in-flight holds are only started when
+ * it succeeds so a missing end hook can never pin a lease. Neither callback
+ * ever throws, since rejecting `execute.before` rejects the user's tool call
+ * and rejecting `execute.after` defects in the host adapter.
+ */
+export async function registerToolHooks(ctx: any, broker: FleetBroker): Promise<(() => Promise<void>) | null> {
+  if (typeof ctx?.tool?.hook !== "function") return null
+
+  const startedCallIds = new Set<string>()
+  const startedExecuteIds = new Set<string>()
+  let disposed = false
+  let afterRegistered = false
+  let disposeAfter: (() => Promise<void> | void) | null = null
+  let disposeBefore: (() => Promise<void> | void) | null = null
+
+  try {
+    const subscription = await ctx.tool.hook("execute.after", async (event: any) => {
+      try {
+        if (!event || typeof event !== "object") return
+        const callId = typeof event.id === "string" && event.id ? event.id : undefined
+        if (event.tool === "execute" || (callId && startedExecuteIds.has(callId))) {
+          if (callId) {
+            startedExecuteIds.delete(callId)
+            broker.handleToolEvent?.(event.status === "error" ? "failed" : "success", { callId })
+          }
+          if (event.tool === "execute" && !(callId && startedCallIds.has(callId))) return
+        }
+        const wasTracked = callId ? startedCallIds.delete(callId) : false
+        const isRemote = isRemoteActivityTool(event.tool)
+        if (!isRemote && !wasTracked) return
+        const boxKeys = isRemote ? extractRemoteToolBoxKeys(event.tool, event.input) : []
+        if (!wasTracked && boxKeys.length === 0) return
+        if (typeof broker.endToolActivity !== "function") return
+        const sessionId = typeof event.sessionID === "string" && event.sessionID ? event.sessionID : undefined
+        await broker.endToolActivity({
+          ...(callId ? { callId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+          boxKeys,
+          refresh: isRemote,
+        })
+      } catch (error) {
+        warn(`couldn't finish remote tool activity: ${error}`)
+      }
+    })
+    afterRegistered = true
+    disposeAfter = toHookDisposer(subscription)
+  } catch (error) {
+    warn(`couldn't hook execute.after: ${error}`)
+  }
+
+  let beforeRegistered = false
+  try {
+    const subscription = await ctx.tool.hook("execute.before", async (event: any, hookContext?: any) => {
+      try {
+        if (!event || typeof event !== "object") return
+        if (event.tool === "shell") {
+          await scopeShellBefore(event, hookContext, ctx, broker)
+          return
+        }
+        // Read only event.sessionID (never a Location-level fallback) so a call
+        // without an owning session cannot refresh or hold another lease.
+        const sessionId = typeof event.sessionID === "string" && event.sessionID ? event.sessionID : undefined
+        if (!sessionId) return
+        const callId = typeof event.id === "string" && event.id ? event.id : undefined
+        const messageId = typeof event.messageID === "string" && event.messageID ? event.messageID : undefined
+        if (event.tool === "execute") {
+          if (afterRegistered && !disposed && callId && messageId && typeof broker.beginExecuteCall === "function") {
+            trackBounded(startedExecuteIds, callId)
+            broker.beginExecuteCall({ callId, sessionId, messageId })
+          }
+          return
+        }
+        const boxKeys = extractRemoteToolBoxKeys(event.tool, event.input)
+        if (boxKeys.length === 0 || typeof broker.beginToolActivity !== "function") return
+        const trackedCallId = afterRegistered && !disposed ? callId : undefined
+        if (trackedCallId) trackBounded(startedCallIds, trackedCallId)
+        const matched = await broker.beginToolActivity({
+          ...(trackedCallId ? { callId: trackedCallId } : {}),
+          sessionId,
+          ...(messageId ? { messageId } : {}),
+          boxKeys,
+          // Nested calls inside `execute` carry both `codemode: true` and `info`;
+          // top-level calls to a Code Mode tool arrive without `info`.
+          nested: event.codemode === true && event.info !== undefined,
+        })
+        if (trackedCallId && (!Array.isArray(matched) || matched.length === 0)) {
+          startedCallIds.delete(trackedCallId)
+        }
+      } catch (error) {
+        warn(`couldn't run execute.before hook: ${error}`)
+      }
+    })
+    beforeRegistered = true
+    disposeBefore = toHookDisposer(subscription)
+  } catch (error) {
+    warn(`couldn't hook execute.before: ${error}`)
+  }
+
+  if (!beforeRegistered && !afterRegistered) return null
+
+  return async () => {
+    if (disposed) return
+    disposed = true
+    const pending: Promise<unknown>[] = []
+    for (const callId of [...startedCallIds]) {
+      startedCallIds.delete(callId)
+      try {
+        const res = broker.endToolActivity?.({ callId, refresh: true })
+        if (res) pending.push(Promise.resolve(res))
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const callId of [...startedExecuteIds]) {
+      startedExecuteIds.delete(callId)
+      try {
+        broker.handleToolEvent?.("failed", { callId })
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const dispose of [disposeBefore, disposeAfter]) {
+      if (!dispose) continue
+      try {
+        pending.push(Promise.resolve(dispose()))
+      } catch {
+        /* ignore */
+      }
+    }
+    if (pending.length > 0) await Promise.allSettled(pending)
   }
 }
 
@@ -377,7 +689,7 @@ export default {
       const events = rpc?.events
       if (!events || typeof events.emit !== "function") return
       try {
-        const snapshot = broker.getSnapshot(0)
+        const snapshot = broker.getSnapshot(0, 0)
         let active = 0
         for (const box of snapshot.boxes) active += box.active_tasks.length
         const emitted: any = events.emit("changed", {
@@ -411,6 +723,27 @@ export default {
           broker.handleSessionEvent?.(ended.type, ended.sessionId)
         } catch (error) {
           warn(`couldn't withdraw a session's waits: ${error}`)
+        }
+        return
+      }
+      const toolEvent = parseToolEvent(event)
+      if (toolEvent) {
+        try {
+          broker.handleToolEvent?.(toolEvent.type, {
+            callId: toolEvent.callId,
+            ...(toolEvent.jobId ? { jobId: toolEvent.jobId } : {}),
+          })
+        } catch (error) {
+          warn(`couldn't record a tool event: ${error}`)
+        }
+        return
+      }
+      const jobEvent = parseJobEvent(event)
+      if (jobEvent) {
+        try {
+          broker.handleJobEvent?.(jobEvent)
+        } catch (error) {
+          warn(`couldn't record a job event: ${error}`)
         }
         return
       }
@@ -458,18 +791,19 @@ export default {
       }
     }
 
-    // Regular `tools.shell({ workdir: "worker-N:..." })` calls during a manual
-    // pick run inside that lease's task scope. Never load-critical.
-    let stopToolHook: (() => void) | null = null
+    // Scope remote `tools.shell` calls to the active manual lease and track
+    // remote file/transfer tool activity (`edit`, `write`, `patch`,
+    // `machine.copy`). Never load-critical.
+    let stopToolHook: (() => Promise<void> | void) | null = null
     if (typeof ctx?.tool?.hook === "function") {
       try {
-        stopToolHook = registerShellCommandHook(ctx, broker)
+        stopToolHook = await registerToolHooks(ctx, broker)
       } catch (error) {
-        warn(`couldn't hook execute.before: ${error}`)
+        warn(`couldn't hook tool execution: ${error}`)
       }
     }
 
-    return () => {
+    return async () => {
       try {
         offChange()
       } catch {
@@ -485,7 +819,7 @@ export default {
         /* ignore */
       }
       try {
-        stopToolHook?.()
+        await stopToolHook?.()
       } catch {
         /* ignore */
       }
@@ -513,6 +847,7 @@ function readOptions(raw: any): PluginOptions {
   if (typeof raw.serverUrl === "string") options.serverUrl = raw.serverUrl
   if (typeof raw.poll === "boolean") options.poll = raw.poll
   if (typeof raw.reservedFreeBoxes === "number") options.reservedFreeBoxes = raw.reservedFreeBoxes
+  if (typeof raw.queueReconnectGraceMs === "number") options.queueReconnectGraceMs = raw.queueReconnectGraceMs
   return options as PluginOptions
 }
 
@@ -569,6 +904,7 @@ function toPickRequest(input: any): PickRequest {
     "long",
     "queue",
     "queue_wait_ms",
+    "wait_id",
   ]
   for (const field of copy) {
     if (input?.[field] !== undefined) out[field] = input[field]
@@ -633,6 +969,7 @@ function compactTask(task: TaskRow) {
     mode: task.mode,
     shell_id: task.shell_id,
     owner_session: task.owner_session,
+    created_at_ms: task.created_at_ms,
     lease_expires_at_ms: task.lease_expires_at_ms,
     heartbeat_at_ms: task.heartbeat_at_ms,
     ended_at_ms: task.ended_at_ms,
@@ -663,6 +1000,8 @@ function compactPickResult(result: any) {
     excluded: result.excluded ?? [],
     queued_wait_ms: result.queued_wait_ms ?? null,
     wait_id: result.wait_id ?? null,
+    retryable: Boolean(result.retryable),
+    retry_until_ms: result.retry_until_ms ?? null,
   }
 }
 
@@ -682,6 +1021,9 @@ function compactRunResult(result: RunResult) {
     unsatisfiable: Boolean(result.unsatisfiable),
     selected: result.selected ? compactRanked(result.selected) : null,
     queued_wait_ms: result.queued_wait_ms ?? null,
+    wait_id: result.wait_id ?? null,
+    retryable: Boolean(result.retryable),
+    retry_until_ms: result.retry_until_ms ?? null,
   }
 }
 
@@ -713,12 +1055,18 @@ function compactRanked(ranked: any) {
   }
 }
 
-async function listBoxes(broker: FleetBroker, historyLimit?: number) {
+function toStatsWindowMs(hours: unknown): number | undefined {
+  if (typeof hours !== "number" || !Number.isFinite(hours)) return undefined
+  return Math.max(0, Math.min(TASK_RETENTION_MS, Math.round(hours * 3_600_000)))
+}
+
+async function listBoxes(broker: FleetBroker, historyLimit?: number, statsWindowHours?: number) {
+  const statsWindowMs = toStatsWindowMs(statsWindowHours)
   // Titles are part of the owner view, so refresh any the cache lacks first.
   const snapshot =
     typeof broker.snapshotWithTitles === "function"
-      ? await broker.snapshotWithTitles(historyLimit)
-      : broker.getSnapshot(historyLimit)
+      ? await broker.snapshotWithTitles(historyLimit, statsWindowMs)
+      : broker.getSnapshot(historyLimit, statsWindowMs)
   return {
     generated_at_ms: snapshot.generated_at_ms,
     db_path: snapshot.db_path,
@@ -732,6 +1080,7 @@ async function listBoxes(broker: FleetBroker, historyLimit?: number) {
     free_workers: snapshot.free_workers ?? 0,
     free_workers_by_size: snapshot.free_workers_by_size ?? { small: 0, large: 0 },
     wait_queue: snapshot.wait_queue ?? [],
+    stats: snapshot.stats ?? null,
     boxes: snapshot.boxes.map((box) => ({
       id: box.id,
       key: box.key,
@@ -851,9 +1200,56 @@ export function parseSessionEndEvent(
           : null
   if (!kind) return null
   const payload = event.data ?? event.properties ?? event.payload ?? {}
+  // Server shutdown publishes `session.execution.interrupted` with `reason: "shutdown"`
+  // while keeping the session's execution claim for restart recovery; keep its
+  // detached queue tickets until they are resumed or their reconnect window expires.
+  if (kind === "interrupted" && payload.reason === "shutdown") return null
   const sessionId = payload.sessionID ?? payload.session_id ?? payload.info?.id ?? payload.id
   if (typeof sessionId !== "string" || !sessionId) return null
   return { type: kind, sessionId }
+}
+
+/**
+ * Terminal `session.tool.success` / `session.tool.failed` events (V2 `data` or
+ * V1 `properties` payloads). A `success` carrying `metadata.jobID` means the
+ * call moved to the background rather than finishing.
+ */
+export function parseToolEvent(
+  event: any,
+): { type: "success" | "failed"; callId: string; jobId?: string } | null {
+  if (!event || typeof event !== "object") return null
+  const type = event.type ?? event.name ?? event.event ?? event.kind
+  if (type !== "session.tool.success" && type !== "session.tool.failed") return null
+  const payload = event.data ?? event.properties ?? event.payload ?? {}
+  const callId = payload.id ?? payload.callID ?? payload.call_id
+  if (typeof callId !== "string" || !callId) return null
+  const jobId = payload.metadata?.jobID ?? payload.metadata?.job_id
+  return {
+    type: type === "session.tool.success" ? "success" : "failed",
+    callId,
+    ...(typeof jobId === "string" && jobId ? { jobId } : {}),
+  }
+}
+
+/**
+ * Background Code Mode job updates (`experimental.job.updated`), used to end
+ * in-flight remote tool holds when a backgrounded script ends or is cancelled
+ * without firing `execute.after`.
+ */
+export function parseJobEvent(
+  event: any,
+): { jobId: string; status: "running" | "completed" | "error" | "cancelled" } | null {
+  if (!event || typeof event !== "object") return null
+  const type = event.type ?? event.name ?? event.event ?? event.kind
+  if (type !== "experimental.job.updated") return null
+  const payload = event.data ?? event.properties ?? event.payload ?? {}
+  const info = payload.info ?? payload
+  if (!info || typeof info !== "object" || info.kind !== "codemode") return null
+  const jobId = info.id
+  const status = info.status
+  if (typeof jobId !== "string" || !jobId) return null
+  if (status !== "running" && status !== "completed" && status !== "error" && status !== "cancelled") return null
+  return { jobId, status }
 }
 
 export function parseShellEvent(

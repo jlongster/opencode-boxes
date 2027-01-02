@@ -8,13 +8,14 @@ This document is the authoritative contract for this plugin. Both the plugin (`s
 2. **Master is never selectable.** `local` (`is_master = 1` / `transport = 'local'`) is excluded unconditionally from `boxes.pick` and `boxes.run`, enforced in both `rankBoxes()` and SQLite triggers.
 3. **At most one active exclusive task per box.** Enforced in both `rankBoxes()` (Step 0 hard exclusion) and SQLite partial unique index `idx_fleet_one_excl_per_box`. If every eligible worker already holds an exclusive task, `pick`/`run` returns `ok: false` (never stacks two exclusive tasks on one box, never falls back to master). `readonly` tasks may share a box.
 4. **Lease lifetime = live work lifetime (+ 15 min grace for `pick`).**
-   - **`boxes.run` (single-shell lease, `shell_id != null`):** Held while its bound shell (and its cgroup/containers) is running. Released **immediately** when that shell exits (`done` on exit `0`, `failed` otherwise; **0 grace**).
-   - **`boxes.pick` (manual multi-step lease, `shell_id == null`):** Held while **any** of the following is alive on that box:
+   - **`boxes.run` (single-shell lease, `shell_id != null`, preferred for standalone commands):** Held while its bound shell (and its cgroup/containers) is running. Released **immediately** when that shell exits (`done` on exit `0`, `failed` otherwise; **0 grace**).
+   - **`boxes.pick` (manual multi-step lease, `shell_id == null`):** Use only when multiple commands or background processes must share one lease, and call `boxes.release` explicitly as soon as the workflow finishes (the grace window is a safety net, not the normal exit). Held while **any** of the following is alive on that box:
      - a shell started by `owner_session` or any descendant child/grandchild session (`parentID` lineage);
+     - an in-flight remote `edit`, `write`, `patch` (every hunk path and `*** Move to:` target), or `machine.copy` (both `from` and `to` endpoints) call with an explicit machine path started by `owner_session` or any descendant session;
      - any process in the task's systemd user slice (`opencode-task-<id>.slice`, including daemonized `nohup`/`setsid` and `env -i` children), **excluding** the task's own Docker proxy service `opencode-task-<id>-proxy.service`;
      - any Docker container labeled `opencode.task=<id>`;
      - any process carrying `OPENCODE_TASK_ID=<id>` in `/proc/<pid>/environ` (fallback when systemd user slices are unavailable, e.g. macOS).
-   - **Grace window (`DEFAULT_GRACE_SEC = 900`, 15 minutes):** For manual `pick` leases, once **nothing** is alive behind the lease, the 15-minute clock starts from when the last shell/process finished (or from `pick` time if nothing ever ran). Any new shell from the owner or its descendant sessions stops the clock; when it finishes, the clock restarts. Once 15 minutes pass with nothing alive and nothing new started, the lease ends (`done`/`failed` if a shell ran, `expired` if idle) and the box is cleaned before reuse.
+   - **Grace window (`DEFAULT_GRACE_SEC = 900`, 15 minutes):** For manual `pick` leases, once **nothing** is alive behind the lease, the 15-minute clock starts from when the last shell/process/remote file tool call finished (or from `pick` time if nothing ever ran). Any new shell or tracked remote file tool call from the owner or its descendant sessions stops the clock (including calls running longer than `grace_sec`); when it finishes or fails, the clock restarts without altering `has_run_shell`, `last_exit_code`, `boxes.run` leases, or terminal leases. Once 15 minutes pass with nothing alive and nothing new started, the lease ends (`done`/`failed` if a shell ran, `expired` if idle) and the box is cleaned before reuse.
 5. **Hung runs keep the lease.** A running shell with no new output **and** quiet box CPU (`cpu_pct < 5%` or `load1 / cores < 0.08`) for ≥ 15 minutes (`HUNG_AFTER_MS = 900_000`) is flagged `hung_since_ms` + `hung_reason`, **never** expired or released. Operators/watchers must kill the stuck task and explicitly `release`. New output clears `hung_since_ms`.
 
    **Phantom running shells (exception to "never expire a running shell").** OpenCode's shell API can keep reporting `running` after the remote process died. On an **online Linux box**, once a `running` shell has been silent for `PHANTOM_SHELL_GRACE_MS = 60 s` past its start / last output growth, the reaper cross-checks the task's cgroup, Docker labels and `/proc` fallback. If that probe answers `ALIVE=0`, the shell is a phantom: a bound `boxes.run` lease is expired and cleaned immediately, while a manual `pick` evicts the dead shell but keeps its between-commands grace before the claim ends. A probe that cannot answer `ALIVE=1`/`ALIVE=0` never expires anything.
@@ -109,10 +110,41 @@ Instead of polling until a box frees up, a caller can wait in a queue that is dr
   `cleanExpiredBox()` (right after it clears `needs_clean`), `setState("active")`, `register()`, the end of a
   `reapTasks()` pass, and `refresh()` after the Tier A probes land.
 - **Timeouts and shutdown:** a waiter that reaches its deadline resolves `ok: false` with
-  `queue wait timed out after <ms>ms`; `broker.stop()` resolves every remaining waiter with `broker stopped`.
+  `queue wait timed out after <ms>ms`; `broker.stop()` resolves every remaining waiter with `broker stopped`
+  and detaches its durable ticket in SQLite (`retryable: true`, `wait_id`, `retry_until_ms`) when retained.
   A grant returns the normal pick result plus `queued_wait_ms`, the time spent waiting.
+- **Durable tickets across reload and restart:** active tickets (`_fleet_wait`), monotonic enqueue/grant counters
+  (`_fleet_meta`), and per-`(size, session)` last-grant epochs (`_fleet_wait_grant`) live in SQLite. Only
+  placement/display fields are stored in `request_json` (never `boxes.run`'s `command`). Granting a queued
+  waiter claims the task, deletes the ticket, and updates `_fleet_wait_grant` inside one `BEGIN IMMEDIATE`
+  transaction, fenced by the owning broker id so a superseded broker cannot grant.
+  - **No ghost grants:** on `broker.stop()` (or on boot when a prior broker crashed without stopping), tickets
+    transition to `detached` with `reconnect_until_ms = min(deadline_ms, now + queueReconnectGraceMs)`
+    (default `DEFAULT_QUEUE_RECONNECT_GRACE_MS = 30 s`, max `300 s`, `0` disables retention). Repeated
+    reloads never extend an already-detached ticket. A detached ticket is never granted a lease; instead, an
+    exclusive detached ticket temporarily holds one matching eligible box against callers strictly behind it
+    in fair order (no head-of-line blocking for short, `readonly`, other-size, or differently pinned work)
+    until it is resumed, withdrawn, or expires.
+  - **Safe retry:** when a shared broker is swapped while another Location still holds a reference, the live
+    proxy re-attaches in-flight `pickOrWait` and pre-claim `run` calls to the replacement broker (up to 8
+    times), preserving `wait_id`, `seq`, `enqueued_at_ms`, and `deadline_ms`, and withdrawing the ticket if
+    the caller aborted during the swap. When the last holder closes (e.g. a single-Location reload, where the
+    host runs cleanup before the new `setup()`), the call returns `ok: false, reason: "broker stopped",
+    retryable: true, wait_id, retry_until_ms`. Retrying with `wait_id` (same session and placement
+    constraints) resumes the ticket or fails without claiming/enqueueing fresh if it is no longer active;
+    retrying with `claim_key` returns a live matching lease (`existing_claim: true`), resumes a matching live
+    ticket, or enqueues fresh at the tail once expired (or if the same session changes placement constraints).
+    Cross-session reuse of a queued `wait_id` or `claim_key` is refused. A duplicate retry of an already
+    attached ticket supersedes the earlier caller (`queue wait superseded by retry`) so only one caller can
+    receive the grant.
+  - **Bounded cleanup:** expired tickets are deleted on drain, boot, stop, and `pruneTelemetry()`, and a
+    single `unref`'d timer wakes the queue when the earliest detached ticket expires. Surviving detached
+    tickets are capped at `MAX_DETACHED_WAITS` (500, keeping earliest `seq`); `_fleet_wait_grant` is pruned
+    past `WAIT_GRANT_RETENTION_MS` (7 days, preserving active waiters) and strictly capped at
+    `MAX_WAIT_GRANT_ROWS` (1,000, keeping the newest grants).
 - **Visibility:** `listWaitQueue()` and `FleetSnapshot.wait_queue` expose each waiter's position, session, title,
-  kind, length, mode and deadline. `FleetSnapshot` also reports `reserved_free_boxes` and `free_workers`.
+  kind, length, mode, deadline, `state` (`attached` or `detached`), and `reconnect_until_ms`. `FleetSnapshot`
+  also reports `reserved_free_boxes` and `free_workers`.
 - **Virtual clocks:** deadline checks use the broker's `now()` inside `drainWaitQueue()`, so the timers are only a
   hint; a fake clock and an explicit drain fully control the queue in tests.
 
@@ -157,14 +189,31 @@ The 15 s Tier A poll is what makes a box online and pickable, so a poller that s
 - Every box in the snapshot carries `connection`, `status`, `load` (latest `load1` or null), `free_ram_mb`
   (latest available RAM, rounded) and `claims`.
 - A claim is a `TaskOwnerView`: `task_id`, `title`, `kind`, `is_long`, `mode`, `status`, `owner_session`,
-  `owner_session_title`, `idle_sec` (seconds since its last heartbeat or creation, whichever is later), `hung` and
-  `hung_reason`.
+  `owner_session_title`, `created_at_ms`, `claimed_sec`, `idle_sec` (seconds since its last heartbeat or creation,
+  whichever is later), `lease_kind` (`"run"` or `"pick"`), `has_run_shell`, `grace_remaining_sec` (whole seconds
+  left in a manual `pick`'s grace window while no tracked shell is running, else `null`), `hung` and `hung_reason`.
 - Session titles are resolved through the transport's `getSessionTitle`, cached (bounded at 500 sessions) and shared
   with the parent-session lookup: one `GET /api/session/:id` fills both. `snapshotWithTitles()` refreshes any title
   the cache lacks before it takes the snapshot, with a tight timeout so `boxes.list` never fails on a slow server.
 - The same snapshot carries the wait queue, so one call shows live claims and who is waiting for a box.
 - It also carries the poller's health (`polling`, `last_poll_at_ms`, `poll_age_ms`, `poll_stalled`,
   `poll_stall_reason`), so one call shows both who owns a box and whether its telemetry is still landing.
+- **Sizing stats (`stats`).** `boxes.list` and the `snapshot` RPC accept an optional `stats_window_hours`
+  (default 24, capped at 168 to match `TASK_RETENTION_MS`, `0` for live-only) and return `FleetSizingStats`
+  overall and split by `by_size.small` / `by_size.large` (with `workers`, `online_workers`, `free_workers`):
+  - `queue`: settled waits persisted in `_fleet_queue_wait` (pruned with `TASK_RETENTION_MS`; immediate
+    non-queued picks are excluded) — `count`, `granted`, `timed_out`, `cancelled`, `stopped`, `pinned`,
+    `total_ms`, `avg_ms`, `p50_ms`, `p95_ms`, `max_ms`, `unpinned_avg_ms`, `unpinned_max_ms` (separating
+    single-box pin contention from fleet shortage), plus live `current_count` and `current_max_ms`.
+  - `claims`: finished lease counts (`ended`, `run_count`, `pick_count`, `exclusive_count`, `expired_count`,
+    `grace_ended_count`, `unused_pick_count`), full claim durations (`claimed_sec_total`/`avg`/`p50`/`p95`/`max`),
+    manual-pick trailing idle time (`idle_tail_sec_total`, `pick_idle_tail_sec_avg`, `idle_tail_sec_max`),
+    window-clipped exclusive utilization (`exclusive_claimed_sec_in_window`, `exclusive_idle_tail_sec_in_window`,
+    including active exclusive leases), and active lease totals (`active_count`, `active_pick_count`,
+    `active_claimed_sec_total`, `active_idle_sec_total`, `active_idle_sec_max`). `releaseTask` preserves
+    `heartbeat_at_ms` for manual `pick` leases (matching `expireTask`; releasing while a tracked shell is still
+    running updates it first), so trailing idle after the last recorded activity survives release. Earlier
+    gaps between commands of a multi-step `pick` are not included in `idle_tail_sec_*`.
 
 ## Edge-Case Rules (Authoritative)
 
@@ -186,11 +235,18 @@ The 15 s Tier A poll is what makes a box online and pickable, so a poller that s
   systemd-run --user --quiet --scope --slice=opencode-task-<id>.slice -- sh -c '<cmd>'
   ```
   Each task gets a single slice (`/workloads.slice/user@<uid>.service/opencode.slice/opencode-task.slice/opencode-task-<id>.slice`), allowing multiple concurrent scopes under the same task without unit-name collisions.
+- **Task slice memory limits (`MemoryHigh` / `MemoryMax`):** before starting the Docker proxy or command scope on Linux, `wrapCommandInTaskScope` applies runtime memory limits (`systemctl --user set-property --runtime`) to `opencode-task-<id>.slice` so a runaway task is throttled and OOM-killed inside its own slice instead of taking down the worker:
+  - **Ceiling and headroom:** `max_ceiling` is the minimum of physical RAM (`/proc/meminfo` `MemTotal`) and every finite `memory.max` on the task slice's ancestor cgroups up to `/sys/fs/cgroup` (starting from the task slice's parent, never the task slice itself; `max` and sentinel values `>= 1 PiB` are ignored). Worker headroom matches `rankBoxes()`: `max(MIN_RAM_RESERVE_BYTES, ceil(ceiling * DEFAULT_RAM_RESERVE_RATIO))` (15%, minimum 1.5 GiB). Ceilings are floored to whole MiB and reserves are rounded up to whole MiB so limits are page-aligned and never reserve less than the target headroom.
+  - **Limits:** `MemoryMax = max_ceiling - reserve`, and `MemoryHigh = floor(MemoryMax * 0.9)` (`TASK_MEMORY_HIGH_RATIO`, leaving a 10% reclaim buffer before OOM), alongside `MemoryAccounting=yes`. If an ancestor cgroup also sets a finite `memory.high`, `MemoryHigh` is further capped at `max(460 MiB, ancestor_high - reserve(ancestor_high))` so the task throttles before the ancestor throttles the worker, while staying strictly below `MemoryMax`.
+  - **Scoped to the task slice only:** only `opencode-task-<id>.slice` is changed, and only with `--runtime`. Parent slices (`opencode-task.slice`, `opencode.slice`, `user@<uid>.service`, `user.slice`), system units, `sysctl`, and persistent systemd config are never modified. Cleanup and the idle-box sweep remove only `50-MemoryAccounting.conf`, `50-MemoryHigh.conf`, and `50-MemoryMax.conf` under `/run/user/<uid>/systemd/user.control/opencode-task-<id>.slice.d` (and remove the directory if empty).
+  - **Idempotent and safe fallback:** the step runs in a quiet subshell (`|| true`) before `systemd-run`. It skips setting limits — without failing, re-running, or polluting the command's output or exit code — on macOS, when `systemd-run`/`systemctl`/`awk` or the user bus is absent, on cgroup v1 (no `/sys/fs/cgroup/cgroup.controllers`), when `memory` is not delegated to the user manager, when no valid ceiling is readable, when `MemoryMax` would be under `512 MiB` (`MIN_TASK_MEMORY_MAX_BYTES`), when the slice already has a finite `MemoryMax` (from an earlier command of the same `pick` or an operator override), when the slice's live `memory.current` is already at or above `MemoryMax`, or when `systemctl --user start`/`set-property` fails.
+  - **Boundaries:** limits apply per task slice, so concurrent `readonly` tasks each get their own cap rather than a shared parent cap. Containers started through a rootful Docker daemon stay in Docker's own cgroup unless `OPENCODE_DOCKER_CGROUP_PARENT` places them in the task slice. `MemorySwapMax` is not modified.
 - **Liveness:** any non-empty `cgroup.procs` under the task slice (recursively, **pruning** `opencode-task-<id>-proxy.service`) OR `docker ps -q --filter label=opencode.task=<id>` is non-empty OR a `/proc/<pid>/environ` carries `OPENCODE_TASK_ID=<id>` (skipping any `opencode-docker-proxy` process).
 - **Docker proxy (`server/docker-proxy.ts`):** a tiny zero-dep Bun Unix-socket HTTP proxy started per task at `/run/user/<uid>/opencode-docker-<id>.sock` forwarding to `/var/run/docker.sock`. On Linux it runs as its own transient service `opencode-task-<id>-proxy.service` **inside** the task's slice, with `OPENCODE_TASK_ID` stripped and `OPENCODE_DOCKER_PROXY_TASK=<id>` set instead; it is excluded from liveness and cleanup kills it with the slice. When `systemd --user` is unavailable it is started with `nohup` and its pid is kept in `/run/user/<uid>/opencode-docker-<id>.pid`; a stale socket without a live pid is cleaned and the proxy booted again. It injects `Labels["opencode.task"] = "<id>"` on container, network, and volume creation (`POST .../containers/create`, `.../networks/create`, `.../volumes/create`), and sets `HostConfig.CgroupParent` when configured. Task shells receive `DOCKER_HOST=unix:///run/user/<uid>/opencode-docker-<id>.sock` and `TESTCONTAINERS_RYUK_DISABLED=true` (no Ryuk).
 - **Hook coverage:**
   - `boxes.run` wraps commands directly before `POST /api/shell`.
   - Regular `tools.shell({ workdir: "worker-N:..." })` calls during a manual `pick` are wrapped via `ctx.tool.hook("execute.before")` when the plugin matches the session (or ancestor) to an active lease on `worker-N`. (Requires zero changes to `opencode-worker`.)
+  - Remote `edit`, `write`, `patch`, and `machine.copy` (`machine_copy` effective name, or `machine.copy` on top-level `execute.before`) are tracked via `ctx.tool.hook("execute.before")` and `ctx.tool.hook("execute.after")` (both `completed` and `error` statuses), with `session.tool.success`/`session.tool.failed`, `experimental.job.updated`, `session.deleted`, `session.execution.interrupted`, and `session.execution.failed` clearing calls that end without `execute.after` (while keeping backgrounded Code Mode jobs alive until they settle or the session is deleted).
 
 
 ## Box Sizes (`small` / `large`)
@@ -220,7 +276,7 @@ Placement, reserved capacity, and queueing rules:
 A queued `boxes.pick` / `boxes.run` wait lives exactly as long as the call that queued it.
 
 - **Abort.** The tool call's `signal` (and an RPC call's `signal`) is passed into `pickOrWait`. Cancelling the Code Mode job, stopping the agent, interrupting the call or dropping the RPC connection removes the waiter from the queue at once; the call returns `ok: false, reason: "queue wait aborted"`. A caller that already aborted never claims a box, and a grant that lands after the abort is released (`cancelled`) instead of being orphaned until grace.
-- **Session end.** `session.deleted`, `session.execution.interrupted` and `session.execution.failed` withdraw every waiter that session owns.
+- **Session end.** `session.deleted`, `session.execution.interrupted` (except `reason: "shutdown"`, which the host emits while keeping the session's execution claim for restart recovery) and `session.execution.failed` withdraw every attached or detached waiter that session owns.
 - **Explicit withdraw.** `boxes.cancel_wait({ id | claim_key | session_id })` (no argument: the caller's own session) withdraws queued waits; `boxes.release({ task_id: "wait_…" })` accepts a wait id too. Pick results carry `wait_id`.
 - **Motivating report (#240, 2026-12-12).** A cancelled background job's child agent left its `size: "large"` pick at the head of the queue for minutes. The small waiters seen "stuck" next to it with 11 free small boxes were pinned (`box:`) to a box another session claimed between their dry-run preview and their pinned pick; the queue held them for that box, and `boxes.list` did not show the pin.
 

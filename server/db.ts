@@ -13,11 +13,16 @@ import { homedir } from "node:os"
 import path from "node:path"
 import {
   DEFAULT_GRACE_SEC,
+  DEFAULT_STATS_WINDOW_MS,
+  MAX_DETACHED_WAITS,
+  MAX_WAIT_GRANT_ROWS,
   RAW_RETENTION_MS,
   SNAPSHOT_HISTORY_LIMIT,
   STALE_AFTER_MS,
   TASK_RETENTION_MS,
   TIER_A_INTERVAL_MS,
+  classifyBoxSize,
+  WAIT_GRANT_RETENTION_MS,
   defaultSlots,
   isMasterBox,
   normalizeRepoSlug,
@@ -26,18 +31,25 @@ import type {
   BoxCandidate,
   BoxRole,
   BoxRow,
+  BoxSize,
   BoxState,
   BoxTransport,
   CheckoutRow,
+  ClaimStats,
+  FleetSizingStats,
   FleetSnapshot,
   LoadRollup,
   LoadSample,
+  QueueWaitOutcome,
+  QueueWaitStats,
   RegisterBoxInput,
   SnapshotBox,
   TaskMode,
   TaskRepoRow,
   TaskRow,
   TaskStatus,
+  WaitQueueEntry,
+  WaitRow,
 } from "./types.ts"
 
 /** Values bun:sqlite accepts as bound parameters. */
@@ -168,6 +180,19 @@ CREATE TABLE IF NOT EXISTS _fleet_task (
 CREATE INDEX IF NOT EXISTS _fleet_idx_task_box_status ON _fleet_task (box_id, status);
 CREATE INDEX IF NOT EXISTS _fleet_idx_task_status_lease ON _fleet_task (status, lease_expires_at_ms);
 CREATE INDEX IF NOT EXISTS _fleet_idx_task_shell ON _fleet_task (shell_id);
+CREATE INDEX IF NOT EXISTS _fleet_idx_task_ended ON _fleet_task (ended_at_ms);
+
+CREATE TABLE IF NOT EXISTS _fleet_queue_wait (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  size TEXT NOT NULL CHECK (size IN ('small','large')),
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+  outcome TEXT NOT NULL CHECK (outcome IN ('granted','timeout','cancelled','stopped')),
+  enqueued_at_ms INTEGER NOT NULL,
+  ended_at_ms INTEGER NOT NULL,
+  waited_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS _fleet_idx_queue_wait_ended ON _fleet_queue_wait (ended_at_ms);
 
 CREATE TABLE IF NOT EXISTS _fleet_task_repo (
   task_id TEXT NOT NULL REFERENCES _fleet_task(id) ON DELETE CASCADE,
@@ -181,6 +206,42 @@ CREATE TABLE IF NOT EXISTS _fleet_task_repo (
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS _fleet_idx_task_repo_checkout ON _fleet_task_repo (checkout_path, active_lock);
+
+CREATE TABLE IF NOT EXISTS _fleet_wait (
+  id TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL UNIQUE,
+  claim_key TEXT,
+  session_id TEXT,
+  size TEXT NOT NULL CHECK (size IN ('small','large')),
+  mode TEXT NOT NULL DEFAULT 'exclusive' CHECK (mode IN ('exclusive','readonly')),
+  is_long INTEGER NOT NULL DEFAULT 0 CHECK (is_long IN (0, 1)),
+  box_key TEXT,
+  title TEXT NOT NULL DEFAULT '',
+  kind TEXT,
+  request_json TEXT NOT NULL,
+  enqueued_at_ms INTEGER NOT NULL,
+  deadline_ms INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('attached','detached')),
+  owner_broker TEXT,
+  detached_at_ms INTEGER,
+  reconnect_until_ms INTEGER,
+  blocked_reason TEXT,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_state_deadline ON _fleet_wait (state, deadline_ms);
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_reconnect ON _fleet_wait (reconnect_until_ms);
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_session ON _fleet_wait (session_id);
+CREATE UNIQUE INDEX IF NOT EXISTS _fleet_idx_wait_claim_key ON _fleet_wait (claim_key) WHERE claim_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS _fleet_wait_grant (
+  size TEXT NOT NULL CHECK (size IN ('small','large')),
+  session_id TEXT NOT NULL,
+  grant_seq INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (size, session_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_grant_seq ON _fleet_wait_grant (grant_seq);
+CREATE INDEX IF NOT EXISTS _fleet_idx_wait_grant_updated ON _fleet_wait_grant (updated_at_ms);
 
 -- Hard master exclusion: a task row can never reference a box that is the
 -- master, locally hosted, or labelled master. The ranker also refuses these,
@@ -305,6 +366,207 @@ type RawTask = Omit<TaskRow, "repos">
 /** Pick an incoming value when supplied (including explicit null), else fall back. */
 function pick<T>(incoming: T | undefined, fallback: T): T {
   return incoming === undefined ? fallback : incoming
+}
+
+interface RawQueueWait {
+  size: BoxSize
+  pinned: number
+  outcome: QueueWaitOutcome
+  waited_ms: number
+}
+
+interface RawTaskSizing {
+  id: string
+  box_id: number
+  shell_id: string | null
+  mode: TaskMode
+  status: TaskStatus
+  created_at_ms: number
+  heartbeat_at_ms: number
+  ended_at_ms: number | null
+  grace_sec: number | null
+  has_run_shell: number
+  cores: number | null
+  ram_bytes: number | null
+}
+
+/** Nearest-rank percentile over a pre-sorted ascending array (null when empty). */
+function percentile(sorted: readonly number[], p: number): number | null {
+  if (sorted.length === 0) return null
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+  return sorted[index]
+}
+
+function summarizeQueueWaits(
+  settled: readonly RawQueueWait[],
+  live: readonly Pick<WaitQueueEntry, "waited_ms">[],
+): QueueWaitStats {
+  let granted = 0
+  let timedOut = 0
+  let cancelled = 0
+  let stopped = 0
+  let pinned = 0
+  let totalMs = 0
+  let unpinnedTotalMs = 0
+  let unpinnedCount = 0
+  let unpinnedMaxMs: number | null = null
+  const durations: number[] = []
+
+  for (const row of settled) {
+    const waited = Math.max(0, row.waited_ms)
+    durations.push(waited)
+    totalMs += waited
+    if (row.outcome === "granted") granted += 1
+    else if (row.outcome === "timeout") timedOut += 1
+    else if (row.outcome === "stopped") stopped += 1
+    else cancelled += 1
+
+    if (row.pinned === 1) {
+      pinned += 1
+    } else {
+      unpinnedCount += 1
+      unpinnedTotalMs += waited
+      unpinnedMaxMs = unpinnedMaxMs === null ? waited : Math.max(unpinnedMaxMs, waited)
+    }
+  }
+
+  durations.sort((a, b) => a - b)
+
+  let currentMaxMs: number | null = null
+  for (const waiter of live) {
+    const waited = Math.max(0, waiter.waited_ms)
+    currentMaxMs = currentMaxMs === null ? waited : Math.max(currentMaxMs, waited)
+  }
+
+  const count = durations.length
+  return {
+    count,
+    granted,
+    timed_out: timedOut,
+    cancelled,
+    stopped,
+    pinned,
+    total_ms: totalMs,
+    avg_ms: count > 0 ? Math.round(totalMs / count) : null,
+    p50_ms: percentile(durations, 50),
+    p95_ms: percentile(durations, 95),
+    max_ms: count > 0 ? durations[count - 1] : null,
+    unpinned_avg_ms: unpinnedCount > 0 ? Math.round(unpinnedTotalMs / unpinnedCount) : null,
+    unpinned_max_ms: unpinnedMaxMs,
+    current_count: live.length,
+    current_max_ms: currentMaxMs,
+  }
+}
+
+function summarizeClaims(
+  rows: readonly RawTaskSizing[],
+  nowMs: number,
+  sinceMs: number,
+  activeShellTaskIds: ReadonlySet<string>,
+): ClaimStats {
+  const hasWindow = nowMs > sinceMs
+  let ended = 0
+  let runCount = 0
+  let pickCount = 0
+  let exclusiveCount = 0
+  let expiredCount = 0
+  let graceEndedCount = 0
+  let unusedPickCount = 0
+  let claimedTotalMs = 0
+  let idleTailTotalMs = 0
+  let idleTailMaxMs: number | null = null
+  let exclClaimedInWindowMs = 0
+  let exclIdleInWindowMs = 0
+  let activeCount = 0
+  let activePickCount = 0
+  let activeClaimedTotalMs = 0
+  let activeIdleTotalMs = 0
+  let activeIdleMaxMs: number | null = null
+  const claimedDurationsMs: number[] = []
+
+  for (const row of rows) {
+    const isActive = row.status === "claimed" || row.status === "running"
+    const isPick = row.shell_id === null
+    const idleStartMs = Math.max(row.heartbeat_at_ms, row.created_at_ms)
+
+    if (isActive) {
+      activeCount += 1
+      if (isPick) activePickCount += 1
+      activeClaimedTotalMs += Math.max(0, nowMs - row.created_at_ms)
+      const isIdlePick = isPick && !activeShellTaskIds.has(row.id)
+      if (isIdlePick) {
+        const idleMs = Math.max(0, nowMs - idleStartMs)
+        activeIdleTotalMs += idleMs
+        activeIdleMaxMs = activeIdleMaxMs === null ? idleMs : Math.max(activeIdleMaxMs, idleMs)
+      }
+      if (hasWindow && row.mode === "exclusive") {
+        exclClaimedInWindowMs += Math.max(0, nowMs - Math.max(row.created_at_ms, sinceMs))
+        if (isIdlePick) {
+          exclIdleInWindowMs += Math.max(0, nowMs - Math.max(idleStartMs, sinceMs))
+        }
+      }
+      continue
+    }
+
+    if (!hasWindow || row.ended_at_ms === null) continue
+    const endMs = row.ended_at_ms
+    const claimedMs = Math.max(0, endMs - row.created_at_ms)
+    ended += 1
+    claimedTotalMs += claimedMs
+    claimedDurationsMs.push(claimedMs)
+    if (row.mode === "exclusive") exclusiveCount += 1
+    if (row.status === "expired") expiredCount += 1
+
+    if (isPick) {
+      pickCount += 1
+      if (Number(row.has_run_shell ?? 0) === 0) unusedPickCount += 1
+      const idleTailMs = Math.max(0, endMs - idleStartMs)
+      idleTailTotalMs += idleTailMs
+      idleTailMaxMs = idleTailMaxMs === null ? idleTailMs : Math.max(idleTailMaxMs, idleTailMs)
+      const graceMs = (row.grace_sec ?? DEFAULT_GRACE_SEC) * 1000
+      if (graceMs > 0 && idleTailMs >= graceMs) graceEndedCount += 1
+    } else {
+      runCount += 1
+    }
+
+    if (row.mode === "exclusive") {
+      const overlapEnd = Math.min(endMs, nowMs)
+      exclClaimedInWindowMs += Math.max(0, overlapEnd - Math.max(row.created_at_ms, sinceMs))
+      if (isPick) {
+        exclIdleInWindowMs += Math.max(0, overlapEnd - Math.max(idleStartMs, sinceMs))
+      }
+    }
+  }
+
+  claimedDurationsMs.sort((a, b) => a - b)
+  const toSec = (ms: number) => Math.round(ms / 1000)
+  const p50 = percentile(claimedDurationsMs, 50)
+  const p95 = percentile(claimedDurationsMs, 95)
+
+  return {
+    ended,
+    run_count: runCount,
+    pick_count: pickCount,
+    exclusive_count: exclusiveCount,
+    expired_count: expiredCount,
+    grace_ended_count: graceEndedCount,
+    unused_pick_count: unusedPickCount,
+    claimed_sec_total: toSec(claimedTotalMs),
+    claimed_sec_avg: ended > 0 ? toSec(claimedTotalMs / ended) : null,
+    claimed_sec_p50: p50 !== null ? toSec(p50) : null,
+    claimed_sec_p95: p95 !== null ? toSec(p95) : null,
+    claimed_sec_max: ended > 0 ? toSec(claimedDurationsMs[ended - 1]) : null,
+    idle_tail_sec_total: toSec(idleTailTotalMs),
+    pick_idle_tail_sec_avg: pickCount > 0 ? toSec(idleTailTotalMs / pickCount) : null,
+    idle_tail_sec_max: idleTailMaxMs !== null ? toSec(idleTailMaxMs) : null,
+    exclusive_claimed_sec_in_window: toSec(exclClaimedInWindowMs),
+    exclusive_idle_tail_sec_in_window: toSec(exclIdleInWindowMs),
+    active_count: activeCount,
+    active_pick_count: activePickCount,
+    active_claimed_sec_total: toSec(activeClaimedTotalMs),
+    active_idle_sec_total: toSec(activeIdleTotalMs),
+    active_idle_sec_max: activeIdleMaxMs !== null ? toSec(activeIdleMaxMs) : null,
+  }
 }
 
 /** Snapshot status is derived from box state first, then telemetry freshness. */
@@ -793,13 +1055,371 @@ export class FleetDb {
     return this.atomic(() => {
       const rawDeleted = this.sqlRun("DELETE FROM _fleet_load_15s WHERE at_ms < ?", nowMs - RAW_RETENTION_MS)
       const rollupDeleted = 0
+      const taskCutoff = nowMs - TASK_RETENTION_MS
       const tasksDeleted = this.sqlRun(
         `DELETE FROM _fleet_task
          WHERE status IN ('done','failed','cancelled','expired')
            AND COALESCE(ended_at_ms, heartbeat_at_ms) < ?`,
-        nowMs - TASK_RETENTION_MS,
+        taskCutoff,
       )
+      this.sqlRun("DELETE FROM _fleet_queue_wait WHERE ended_at_ms < ?", taskCutoff)
+      this.pruneExpiredWaits(nowMs)
+      this.pruneWaitGrants(nowMs)
       return { rawDeleted, rollupDeleted, tasksDeleted }
+    })
+  }
+
+  // -------------------------------------------------------------- wait queue
+
+  private nextWaitCounter(metaKey: "wait_seq" | "wait_grant_seq", tableMax: number, nowMs: number): number {
+    const raw = this.getMeta(metaKey)
+    const parsed = raw !== null ? Number.parseInt(raw, 10) : 0
+    const stored = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+    const next = Math.max(stored, tableMax) + 1
+    this.setMeta(metaKey, String(next), nowMs)
+    return next
+  }
+
+  insertWait(input: {
+    id: string
+    claimKey: string | null
+    sessionId: string | null
+    size: BoxSize
+    mode: TaskMode
+    isLong: boolean
+    boxKey: string | null
+    title: string
+    kind: string | null
+    requestJson: string
+    enqueuedAtMs: number
+    deadlineMs: number
+    ownerBroker: string
+    blockedReason: string | null
+  }): WaitRow {
+    return this.atomic(() => {
+      const maxRow = this.sqlGet<{ max_seq: number }>("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM _fleet_wait")
+      const seq = this.nextWaitCounter("wait_seq", maxRow?.max_seq ?? 0, input.enqueuedAtMs)
+      this.sqlRun(
+        `INSERT INTO _fleet_wait (
+           id, seq, claim_key, session_id, size, mode, is_long, box_key,
+           title, kind, request_json, enqueued_at_ms, deadline_ms,
+           state, owner_broker, detached_at_ms, reconnect_until_ms,
+           blocked_reason, updated_at_ms
+         ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'attached',?,NULL,NULL,?,?)`,
+        input.id,
+        seq,
+        input.claimKey,
+        input.sessionId,
+        input.size,
+        input.mode,
+        input.isLong ? 1 : 0,
+        input.boxKey,
+        input.title,
+        input.kind,
+        input.requestJson,
+        input.enqueuedAtMs,
+        input.deadlineMs,
+        input.ownerBroker,
+        input.blockedReason,
+        input.enqueuedAtMs,
+      )
+      const row = this.getWait(input.id)
+      if (!row) throw new Error(`queued wait ${input.id} disappeared`)
+      return row
+    })
+  }
+
+  /** Re-attach a live caller to an existing ticket, preserving id, seq, and enqueued_at_ms. */
+  attachWait(input: {
+    id: string
+    ownerBroker: string
+    deadlineMs: number
+    title: string
+    kind: string | null
+    requestJson: string
+    blockedReason: string | null
+    nowMs: number
+  }): WaitRow | null {
+    return this.atomic(() => {
+      const changed = this.sqlRun(
+        `UPDATE _fleet_wait SET
+           state = 'attached',
+           owner_broker = ?,
+           detached_at_ms = NULL,
+           reconnect_until_ms = NULL,
+           deadline_ms = ?,
+           title = ?,
+           kind = ?,
+           request_json = ?,
+           blocked_reason = ?,
+           updated_at_ms = ?
+         WHERE id = ?`,
+        input.ownerBroker,
+        input.deadlineMs,
+        input.title,
+        input.kind,
+        input.requestJson,
+        input.blockedReason,
+        input.nowMs,
+        input.id,
+      )
+      return changed > 0 ? this.getWait(input.id) : null
+    })
+  }
+
+  getWait(id: string): WaitRow | null {
+    return this.sqlGet<WaitRow>("SELECT * FROM _fleet_wait WHERE id = ?", id)
+  }
+
+  getWaitByClaimKey(claimKey: string): WaitRow | null {
+    return this.sqlGet<WaitRow>("SELECT * FROM _fleet_wait WHERE claim_key = ? LIMIT 1", claimKey)
+  }
+
+  listWaits(): WaitRow[] {
+    return this.sqlAll<WaitRow>("SELECT * FROM _fleet_wait ORDER BY seq ASC")
+  }
+
+  setWaitBlockedReason(id: string, reason: string | null, nowMs: number): void {
+    this.sqlRun("UPDATE _fleet_wait SET blocked_reason = ?, updated_at_ms = ? WHERE id = ?", reason, nowMs, id)
+  }
+
+  clearWaitClaimKey(id: string, nowMs: number): void {
+    this.sqlRun("UPDATE _fleet_wait SET claim_key = NULL, updated_at_ms = ? WHERE id = ?", nowMs, id)
+  }
+
+  deleteWait(id: string): boolean {
+    return this.sqlRun("DELETE FROM _fleet_wait WHERE id = ?", id) > 0
+  }
+
+  /** Delete a ticket only while this broker owns it (or optionally while still detached). */
+  deleteWaitIfOwned(id: string, ownerBroker: string, allowDetached: boolean = false): boolean {
+    if (allowDetached) {
+      return (
+        this.sqlRun(
+          "DELETE FROM _fleet_wait WHERE id = ? AND ((state = 'attached' AND owner_broker = ?) OR state = 'detached')",
+          id,
+          ownerBroker,
+        ) > 0
+      )
+    }
+    return (
+      this.sqlRun(
+        "DELETE FROM _fleet_wait WHERE id = ? AND state = 'attached' AND owner_broker = ?",
+        id,
+        ownerBroker,
+      ) > 0
+    )
+  }
+
+  deleteWaitsMatching(selector: { id?: string; claim_key?: string; session_id?: string }): string[] {
+    const where: string[] = []
+    const params: SqlValue[] = []
+    if (selector.id != null) {
+      where.push("id = ?")
+      params.push(selector.id)
+    }
+    if (selector.claim_key != null) {
+      where.push("claim_key = ?")
+      params.push(selector.claim_key)
+    }
+    if (selector.session_id != null) {
+      where.push("session_id = ?")
+      params.push(selector.session_id)
+    }
+    if (where.length === 0) return []
+    return this.atomic(() => {
+      const clause = where.join(" AND ")
+      const rows = this.sqlAll<{ id: string }>(`SELECT id FROM _fleet_wait WHERE ${clause}`, ...params)
+      if (rows.length === 0) return []
+      this.sqlRun(`DELETE FROM _fleet_wait WHERE ${clause}`, ...params)
+      return rows.map((row) => row.id)
+    })
+  }
+
+  /**
+   * Detach tickets owned by a stopping broker for a bounded reconnect window.
+   * Already-detached rows are never extended. Returns surviving detached `id -> reconnect_until_ms`.
+   */
+  detachBrokerWaits(
+    ownerBroker: string,
+    nowMs: number,
+    reconnectGraceMs: number,
+    maxDetached: number = MAX_DETACHED_WAITS,
+  ): Map<string, number> {
+    const grace = Math.max(0, Math.floor(reconnectGraceMs))
+    return this.atomic(() => {
+      this.sqlRun(
+        `UPDATE _fleet_wait SET
+           state = 'detached',
+           owner_broker = NULL,
+           detached_at_ms = ?,
+           reconnect_until_ms = MIN(deadline_ms, ?),
+           updated_at_ms = ?
+         WHERE state = 'attached' AND owner_broker = ?`,
+        nowMs,
+        nowMs + grace,
+        nowMs,
+        ownerBroker,
+      )
+      this.pruneExpiredWaits(nowMs, maxDetached)
+      const rows = this.sqlAll<{ id: string; reconnect_until_ms: number }>(
+        `SELECT id, COALESCE(reconnect_until_ms, deadline_ms) AS reconnect_until_ms
+           FROM _fleet_wait
+          WHERE state = 'detached' AND deadline_ms > ? AND COALESCE(reconnect_until_ms, deadline_ms) > ?`,
+        nowMs,
+        nowMs,
+      )
+      const surviving = new Map<string, number>()
+      for (const row of rows) surviving.set(row.id, row.reconnect_until_ms)
+      return surviving
+    })
+  }
+
+  /**
+   * On broker boot, detach any ticket left `attached` by a prior or crashed
+   * broker (fencing the old broker out) without extending already-detached rows.
+   */
+  recoverOrphanedWaits(
+    ownerBroker: string,
+    nowMs: number,
+    reconnectGraceMs: number,
+    maxDetached: number = MAX_DETACHED_WAITS,
+  ): { detached: number; pruned: number } {
+    const grace = Math.max(0, Math.floor(reconnectGraceMs))
+    return this.atomic(() => {
+      const detached = this.sqlRun(
+        `UPDATE _fleet_wait SET
+           state = 'detached',
+           owner_broker = NULL,
+           detached_at_ms = ?,
+           reconnect_until_ms = MIN(deadline_ms, ?),
+           updated_at_ms = ?
+         WHERE state = 'attached' AND (owner_broker IS NULL OR owner_broker != ?)`,
+        nowMs,
+        nowMs + grace,
+        nowMs,
+        ownerBroker,
+      )
+      const pruned = this.pruneExpiredWaits(nowMs, maxDetached)
+      return { detached, pruned }
+    })
+  }
+
+  /** Remove expired wait tickets and cap surviving detached rows (earliest seq kept). */
+  pruneExpiredWaits(nowMs: number = Date.now(), maxDetached: number = MAX_DETACHED_WAITS): number {
+    const cap = Math.max(0, Math.floor(maxDetached))
+    return this.atomic(() => {
+      const expired = this.sqlRun(
+        `DELETE FROM _fleet_wait
+          WHERE deadline_ms <= ?
+             OR (state = 'detached' AND reconnect_until_ms IS NOT NULL AND reconnect_until_ms <= ?)`,
+        nowMs,
+        nowMs,
+      )
+      const overflow = this.sqlRun(
+        `DELETE FROM _fleet_wait
+          WHERE id IN (
+            SELECT id FROM _fleet_wait
+             WHERE state = 'detached'
+             ORDER BY seq ASC
+             LIMIT -1 OFFSET ?
+          )`,
+        cap,
+      )
+      return expired + overflow
+    })
+  }
+
+  /** Remove only expired detached tickets so attached callers still settle with a timeout reason. */
+  pruneExpiredDetachedWaits(nowMs: number = Date.now()): number {
+    return this.sqlRun(
+      `DELETE FROM _fleet_wait
+        WHERE state = 'detached'
+          AND (deadline_ms <= ? OR (reconnect_until_ms IS NOT NULL AND reconnect_until_ms <= ?))`,
+      nowMs,
+      nowMs,
+    )
+  }
+
+  nextDetachedExpiryMs(): number | null {
+    const row = this.sqlGet<{ next_ms: number | null }>(
+      `SELECT MIN(MIN(deadline_ms, COALESCE(reconnect_until_ms, deadline_ms))) AS next_ms
+         FROM _fleet_wait
+        WHERE state = 'detached'`,
+    )
+    return row?.next_ms ?? null
+  }
+
+  /** Per-`(size, session)` last queued grant sequence, keyed by `size + "\0" + session_id`. */
+  getWaitGrantMap(): Map<string, number> {
+    const rows = this.sqlAll<{ size: BoxSize; session_id: string; grant_seq: number }>(
+      "SELECT size, session_id, grant_seq FROM _fleet_wait_grant",
+    )
+    const map = new Map<string, number>()
+    for (const row of rows) map.set(row.size + "\0" + row.session_id, row.grant_seq)
+    return map
+  }
+
+  recordWaitGrant(
+    size: BoxSize,
+    sessionId: string | null,
+    nowMs: number,
+    maxRows: number = MAX_WAIT_GRANT_ROWS,
+  ): number {
+    const cap = Math.max(0, Math.floor(maxRows))
+    return this.atomic(() => {
+      const maxRow = this.sqlGet<{ max_seq: number }>(
+        "SELECT COALESCE(MAX(grant_seq), 0) AS max_seq FROM _fleet_wait_grant",
+      )
+      const seq = this.nextWaitCounter("wait_grant_seq", maxRow?.max_seq ?? 0, nowMs)
+      if (sessionId) {
+        this.sqlRun(
+          `INSERT INTO _fleet_wait_grant (size, session_id, grant_seq, updated_at_ms)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(size, session_id) DO UPDATE SET
+             grant_seq = excluded.grant_seq,
+             updated_at_ms = excluded.updated_at_ms`,
+          size,
+          sessionId,
+          seq,
+          nowMs,
+        )
+        this.sqlRun(
+          `DELETE FROM _fleet_wait_grant
+            WHERE grant_seq <= COALESCE(
+              (SELECT grant_seq FROM _fleet_wait_grant ORDER BY grant_seq DESC LIMIT 1 OFFSET ?),
+              -1
+            )`,
+          cap,
+        )
+      }
+      return seq
+    })
+  }
+
+  /** Prune stale fairness grant history by age (keeping active waiters) and enforce a strict row cap. */
+  pruneWaitGrants(nowMs: number = Date.now(), maxRows: number = MAX_WAIT_GRANT_ROWS): number {
+    const cap = Math.max(0, Math.floor(maxRows))
+    return this.atomic(() => {
+      const stale = this.sqlRun(
+        `DELETE FROM _fleet_wait_grant
+          WHERE updated_at_ms < ?
+            AND NOT EXISTS (
+              SELECT 1 FROM _fleet_wait w
+               WHERE w.size = _fleet_wait_grant.size
+                 AND w.session_id = _fleet_wait_grant.session_id
+            )`,
+        nowMs - WAIT_GRANT_RETENTION_MS,
+      )
+      const overflow = this.sqlRun(
+        `DELETE FROM _fleet_wait_grant
+          WHERE grant_seq <= COALESCE(
+            (SELECT grant_seq FROM _fleet_wait_grant ORDER BY grant_seq DESC LIMIT 1 OFFSET ?),
+            -1
+          )`,
+        cap,
+      )
+      return stale + overflow
     })
   }
 
@@ -1385,18 +2005,23 @@ export class FleetDb {
 
   /**
    * Keep a live lease warm without touching progress marks or a hung flag: the
-   * session is active (a command runs, or it is between commands).
+   * session is active (a command or remote file tool runs, or just finished).
+   * Never mutates a terminal lease and never moves `heartbeat_at_ms` backwards
+   * when an older async update arrives late.
    */
-  recordActivity(taskId: string, nowMs: number): void {
-    this.sqlRun(
-      `UPDATE _fleet_task SET
-         heartbeat_at_ms = ?,
-         lease_expires_at_ms = ? + COALESCE(grace_sec, ?) * 1000
-       WHERE id = ? AND status IN ('claimed','running')`,
-      nowMs,
-      nowMs,
-      DEFAULT_GRACE_SEC,
-      taskId,
+  recordActivity(taskId: string, nowMs: number): boolean {
+    return (
+      this.sqlRun(
+        `UPDATE _fleet_task SET
+           heartbeat_at_ms = ?,
+           lease_expires_at_ms = ? + COALESCE(grace_sec, ?) * 1000
+         WHERE id = ? AND status IN ('claimed','running') AND heartbeat_at_ms <= ?`,
+        nowMs,
+        nowMs,
+        DEFAULT_GRACE_SEC,
+        taskId,
+        nowMs,
+      ) > 0
     )
   }
 
@@ -1412,6 +2037,10 @@ export class FleetDb {
       if (!task || (task.status !== "claimed" && task.status !== "running")) return null
 
       const status: TaskStatus = opts.status ?? "done"
+      // Keep a manual pick's last activity timestamp so trailing idle time
+      // (ended_at_ms - heartbeat_at_ms) stays visible for sizing, matching
+      // expireTask. A bound boxes.run lease runs until its shell exits (0 grace).
+      const heartbeatAtMs = task.shell_id === null ? task.heartbeat_at_ms : nowMs
       this.sqlRun(
         `UPDATE _fleet_task SET
            status = ?,
@@ -1422,7 +2051,7 @@ export class FleetDb {
         status,
         nowMs,
         opts.error === undefined ? task.error : opts.error,
-        nowMs,
+        heartbeatAtMs,
         id,
       )
       // Free the repo locks so another box can claim the same checkout.
@@ -1600,6 +2229,139 @@ export class FleetDb {
       reason,
       taskId,
     )
+  }
+
+  // ------------------------------------------------------------ sizing stats
+
+  /** Record one settled wait-queue entry for fleet sizing visibility. */
+  recordQueueWait(input: {
+    size: BoxSize
+    pinned?: boolean
+    outcome: QueueWaitOutcome
+    enqueuedAtMs: number
+    endedAtMs: number
+    waitedMs: number
+  }): void {
+    this.sqlRun(
+      `INSERT INTO _fleet_queue_wait (
+         size, pinned, outcome, enqueued_at_ms, ended_at_ms, waited_ms
+       ) VALUES (?,?,?,?,?,?)`,
+      input.size,
+      input.pinned ? 1 : 0,
+      input.outcome,
+      Math.round(input.enqueuedAtMs),
+      Math.round(input.endedAtMs),
+      Math.max(0, Math.round(input.waitedMs)),
+    )
+  }
+
+  /**
+   * Summarize queue wait times and claim/trailing-idle durations over a recent
+   * window (overall and split by `small` / `large`) for fleet sizing.
+   */
+  getSizingStats(opts: {
+    nowMs?: number
+    windowMs?: number
+    waitQueue?: readonly Pick<WaitQueueEntry, "size" | "waited_ms">[]
+    activeShellTaskIds?: ReadonlySet<string>
+    sizeByBoxId?: ReadonlyMap<number, BoxSize>
+  } = {}): FleetSizingStats {
+    const nowMs = opts.nowMs ?? Date.now()
+    const rawWindow = opts.windowMs
+    const windowMs =
+      typeof rawWindow === "number" && Number.isFinite(rawWindow)
+        ? Math.max(0, Math.min(TASK_RETENTION_MS, Math.floor(rawWindow)))
+        : DEFAULT_STATS_WINDOW_MS
+    const sinceMs = nowMs - windowMs
+    const waitQueue = opts.waitQueue ?? []
+    const activeShellTaskIds = opts.activeShellTaskIds ?? new Set<string>()
+    const sizeByBoxId = opts.sizeByBoxId
+
+    const waits: RawQueueWait[] =
+      windowMs > 0
+        ? this.sqlAll<RawQueueWait>(
+            `SELECT size, pinned, outcome, waited_ms
+               FROM _fleet_queue_wait
+              WHERE ended_at_ms >= ? AND ended_at_ms <= ?`,
+            sinceMs,
+            nowMs,
+          )
+        : []
+
+    const tasks: RawTaskSizing[] =
+      windowMs > 0
+        ? this.sqlAll<RawTaskSizing>(
+            `SELECT t.id, t.box_id, t.shell_id, t.mode, t.status,
+                    t.created_at_ms, t.heartbeat_at_ms, t.ended_at_ms,
+                    t.grace_sec, t.has_run_shell,
+                    b.cores, b.ram_bytes
+               FROM _fleet_task t
+               JOIN _fleet_box b ON b.id = t.box_id
+              WHERE t.status IN ('claimed','running')
+                 OR (t.ended_at_ms IS NOT NULL AND t.ended_at_ms >= ? AND t.ended_at_ms <= ?)`,
+            sinceMs,
+            nowMs,
+          )
+        : this.sqlAll<RawTaskSizing>(
+            `SELECT t.id, t.box_id, t.shell_id, t.mode, t.status,
+                    t.created_at_ms, t.heartbeat_at_ms, t.ended_at_ms,
+                    t.grace_sec, t.has_run_shell,
+                    b.cores, b.ram_bytes
+               FROM _fleet_task t
+               JOIN _fleet_box b ON b.id = t.box_id
+              WHERE t.status IN ('claimed','running')`,
+          )
+
+    const waitsBySize: Record<BoxSize, RawQueueWait[]> = { small: [], large: [] }
+    for (const row of waits) waitsBySize[row.size === "large" ? "large" : "small"].push(row)
+
+    const liveBySize: Record<BoxSize, Array<Pick<WaitQueueEntry, "size" | "waited_ms">>> = { small: [], large: [] }
+    for (const waiter of waitQueue) liveBySize[waiter.size === "large" ? "large" : "small"].push(waiter)
+
+    const tasksBySize: Record<BoxSize, RawTaskSizing[]> = { small: [], large: [] }
+    const activeExclBoxIds = new Set<number>()
+    for (const row of tasks) {
+      const size = sizeByBoxId?.get(row.box_id) ?? classifyBoxSize(row.cores, row.ram_bytes)
+      tasksBySize[size].push(row)
+      if ((row.status === "claimed" || row.status === "running") && row.mode === "exclusive") {
+        activeExclBoxIds.add(row.box_id)
+      }
+    }
+
+    const workerCounts: Record<BoxSize, { workers: number; online_workers: number; free_workers: number }> = {
+      small: { workers: 0, online_workers: 0, free_workers: 0 },
+      large: { workers: 0, online_workers: 0, free_workers: 0 },
+    }
+    for (const box of this.listBoxes()) {
+      if (isMasterBox(box) || box.role !== "worker" || box.state !== "active") continue
+      const size = sizeByBoxId?.get(box.id) ?? classifyBoxSize(box.cores, box.ram_bytes)
+      const bucket = workerCounts[size]
+      bucket.workers += 1
+      if (box.last_seen_ms !== null && nowMs - box.last_seen_ms <= STALE_AFTER_MS) {
+        bucket.online_workers += 1
+        if (box.needs_clean === 0 && !activeExclBoxIds.has(box.id)) {
+          bucket.free_workers += 1
+        }
+      }
+    }
+
+    return {
+      window_ms: windowMs,
+      queue: summarizeQueueWaits(waits, waitQueue),
+      claims: summarizeClaims(tasks, nowMs, sinceMs, activeShellTaskIds),
+      by_size: {
+        small: {
+          ...workerCounts.small,
+          queue: summarizeQueueWaits(waitsBySize.small, liveBySize.small),
+          claims: summarizeClaims(tasksBySize.small, nowMs, sinceMs, activeShellTaskIds),
+        },
+        large: {
+          ...workerCounts.large,
+          queue: summarizeQueueWaits(waitsBySize.large, liveBySize.large),
+          claims: summarizeClaims(tasksBySize.large, nowMs, sinceMs, activeShellTaskIds),
+        },
+      },
+    }
   }
 
   // ---------------------------------------------------------------- snapshot

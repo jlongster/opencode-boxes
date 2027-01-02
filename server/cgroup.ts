@@ -9,8 +9,95 @@
  * string building so the same code runs on any box.
  */
 
+import { DEFAULT_RAM_RESERVE_RATIO, MIN_RAM_RESERVE_BYTES } from "./types.ts"
+
 /** Task ids come from the caller, so they are restricted to a shell-safe alphabet. */
 const TASK_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/
+
+const MIB = 1024 * 1024
+
+/** Soft throttle limit as a fraction of the task slice's MemoryMax (10% reclaim buffer). */
+export const TASK_MEMORY_HIGH_RATIO = 0.9
+
+/** Smallest MemoryMax applied to a task slice; tighter ceilings skip limits instead of starving tasks. */
+export const MIN_TASK_MEMORY_MAX_BYTES = 512 * MIB
+
+/** Cgroup values at or above 1 PiB are treated as unlimited sentinels (e.g. LONG_MAX / UINT64_MAX). */
+const MAX_FINITE_MEMORY_BYTES = 1024 * 1024 * 1024 * MIB
+
+/** Runtime drop-ins written by `systemctl --user set-property --runtime` for task slice memory limits. */
+const TASK_MEMORY_DROPINS = [
+  "50-MemoryAccounting.conf",
+  "50-MemoryHigh.conf",
+  "50-MemoryMax.conf",
+] as const
+
+/**
+ * POSIX awk program computing "<MemoryHigh> <MemoryMax>" in MiB-aligned bytes.
+ * Uses integer MiB math and `printf "%.0f"` so it stays exact across 32-bit and
+ * 64-bit shells and across gawk, mawk, nawk and BusyBox awk.
+ */
+const TASK_MEMORY_AWK = [
+  "function parse_bytes(s, v) {",
+  "  if (s !~ /^[0-9]+$/) return -1",
+  '  sub(/^0+/, "", s)',
+  '  if (s == "") return 0',
+  "  if (length(s) > 16) return -1",
+  "  v = s + 0",
+  "  if (v >= max_limit) return -1",
+  "  return v",
+  "}",
+  "function reserve_for(mib, r) {",
+  "  r = int((mib * reserve_bps + 9999) / 10000)",
+  "  if (r < min_reserve_mib) r = min_reserve_mib",
+  "  return r",
+  "}",
+  '$1 == "MemTotal:" && $2 ~ /^[0-9]+$/ && (NF == 2 || $3 == "kB") {',
+  "  kb = parse_bytes($2)",
+  "  if (kb > 0 && kb < max_limit / 1024) {",
+  "    b = kb * 1024",
+  "    if (!have_max || b < max_ceil) { max_ceil = b; have_max = 1 }",
+  "  }",
+  "}",
+  "END {",
+  '  n = split(max_vals, a, " ")',
+  "  for (i = 1; i <= n; i++) {",
+  "    b = parse_bytes(a[i])",
+  "    if (b >= 0 && (!have_max || b < max_ceil)) { max_ceil = b; have_max = 1 }",
+  "  }",
+  "  if (!have_max) exit 0",
+  "  ceil_mib = int(max_ceil / mib_bytes)",
+  "  max_mib = ceil_mib - reserve_for(ceil_mib)",
+  "  if (max_mib < min_max_mib) exit 0",
+  "  high_mib = int((max_mib * high_bps) / 10000)",
+  "  min_high_mib = int((min_max_mib * high_bps) / 10000)",
+  "  if (min_high_mib < 1) min_high_mib = 1",
+  '  n = split(high_vals, h, " ")',
+  "  for (i = 1; i <= n; i++) {",
+  "    b = parse_bytes(h[i])",
+  "    if (b >= 0 && (!have_high || b < high_ceil)) { high_ceil = b; have_high = 1 }",
+  "  }",
+  "  if (have_high) {",
+  "    hc_mib = int(high_ceil / mib_bytes)",
+  "    hc_cap = hc_mib - reserve_for(hc_mib)",
+  "    if (hc_cap < min_high_mib) hc_cap = min_high_mib",
+  "    if (hc_cap < high_mib) high_mib = hc_cap",
+  "  }",
+  "  if (high_mib >= max_mib) high_mib = max_mib - 1",
+  "  if (high_mib < 1) exit 0",
+  "  max_bytes = max_mib * mib_bytes",
+  "  cur = parse_bytes(cur_val)",
+  "  if (cur > 0 && cur >= max_bytes) exit 0",
+  '  printf "%.0f %.0f\\n", high_mib * mib_bytes, max_bytes',
+  "}",
+].join("\n")
+
+export interface TaskSliceMemoryScriptOptions {
+  /** Override `/proc/meminfo` path (for tests). */
+  readonly meminfoPath?: string
+  /** Override `/sys/fs/cgroup` root (for tests). */
+  readonly cgroupRoot?: string
+}
 
 /**
  * Reject anything that is not a bounded [a-zA-Z0-9_-] task id.
@@ -290,9 +377,159 @@ function dockerProxySnippet(taskId: string): string[] {
 }
 
 /**
- * Wrap a command so it runs inside a task's systemd user slice and, when
- * asked, behind the Docker proxy. macOS has no systemd, so it gets the
- * environment and the plain command.
+ * POSIX sh lines (meant to run in a subshell or standalone script) that apply
+ * runtime MemoryHigh/MemoryMax limits strictly to one task's systemd user slice,
+ * reserving worker headroom below `min(MemTotal, ancestor cgroup ceilings)`.
+ *
+ * Every unsupported or failing condition exits 0 without applying limits so
+ * callers always fall back cleanly to running the task unbounded.
+ */
+function taskSliceMemoryLines(taskId: string, opts: TaskSliceMemoryScriptOptions = {}): string[] {
+  const slice = taskSliceName(taskId)
+  const cgroupRoot = (opts.cgroupRoot ?? "/sys/fs/cgroup").replace(/\/+$/, "")
+  const meminfoPath = opts.meminfoPath ?? "/proc/meminfo"
+  const reserveBps = Math.round(DEFAULT_RAM_RESERVE_RATIO * 10_000)
+  const minReserveMib = Math.ceil(MIN_RAM_RESERVE_BYTES / MIB)
+  const minMaxMib = Math.ceil(MIN_TASK_MEMORY_MAX_BYTES / MIB)
+  const highBps = Math.round(TASK_MEMORY_HIGH_RATIO * 10_000)
+  return [
+    "command -v systemctl >/dev/null 2>&1 || exit 0",
+    "command -v awk >/dev/null 2>&1 || exit 0",
+    "oc_slice=" + shQuote(slice),
+    "oc_cg_root=" + shQuote(cgroupRoot),
+    "oc_meminfo=" + shQuote(meminfoPath),
+    // Require unified cgroup v2; cgroup v1 does not support MemoryHigh.
+    '[ -f "$oc_cg_root/cgroup.controllers" ] || exit 0',
+    "oc_mgr_cg=$(systemctl --user show -p ControlGroup --value -- -.slice 2>/dev/null || true)",
+    'if [ -z "$oc_mgr_cg" ]; then',
+    "  oc_mgr_cg=$(systemctl --user show -p ControlGroup --value 2>/dev/null || true)",
+    "fi",
+    'case "$oc_mgr_cg" in',
+    "  */../*|*/..|*//*) exit 0 ;;",
+    "  /*) ;;",
+    "  *) exit 0 ;;",
+    "esac",
+    "oc_mgr_rel=${oc_mgr_cg%/}",
+    'oc_mgr_dir="$oc_cg_root$oc_mgr_rel"',
+    '[ -d "$oc_mgr_dir" ] || exit 0',
+    '[ -r "$oc_mgr_dir/cgroup.controllers" ] || exit 0',
+    // Skip when the memory controller is not delegated to this user manager.
+    "LC_ALL=C awk '{ for (i = 1; i <= NF; i++) if ($i == \"memory\") found = 1 } END { exit(found ? 0 : 1) }' \"$oc_mgr_dir/cgroup.controllers\" 2>/dev/null || exit 0",
+    // Leave an already-configured slice alone (later commands of a pick or an operator override).
+    'oc_cur_max=$(systemctl --user show -p MemoryMax --value "$oc_slice" 2>/dev/null || true)',
+    'case "$oc_cur_max" in',
+    '  ""|infinity|"[not set]"|18446744073709551615) ;;',
+    "  *) exit 0 ;;",
+    "esac",
+    // Start the empty slice first so any ancestor slice drop-ins are realized before reading ceilings.
+    'systemctl --user start "$oc_slice" >/dev/null 2>&1 || exit 0',
+    'oc_slice_cg=$(systemctl --user show -p ControlGroup --value "$oc_slice" 2>/dev/null || true)',
+    'oc_slice_dir=""',
+    // Walk strictly from the task slice's parent upward so the slice's own limits never ratchet down.
+    'case "$oc_slice_cg" in',
+    "  */../*|*/..|*//*) oc_walk=$oc_mgr_rel ;;",
+    '  "$oc_mgr_rel"/*/"$oc_slice"|"$oc_mgr_rel"/"$oc_slice")',
+    '    oc_slice_dir="$oc_cg_root$oc_slice_cg"',
+    "    oc_walk=${oc_slice_cg%/*}",
+    "    ;;",
+    "  *) oc_walk=$oc_mgr_rel ;;",
+    "esac",
+    "oc_ws=$(printf ' \\t')",
+    'oc_cur_val=""',
+    'if [ -n "$oc_slice_dir" ]; then',
+    '  if [ -r "$oc_slice_dir/memory.max" ]; then',
+    '    oc_v=""',
+    '    IFS="$oc_ws" read -r oc_v < "$oc_slice_dir/memory.max" 2>/dev/null || true',
+    '    case "$oc_v" in',
+    "      \"\"|max|*[!0-9]*) ;;",
+    "      *) exit 0 ;;",
+    "    esac",
+    "  fi",
+    '  if [ -r "$oc_slice_dir/memory.current" ]; then',
+    '    oc_v=""',
+    '    IFS="$oc_ws" read -r oc_v < "$oc_slice_dir/memory.current" 2>/dev/null || true',
+    '    case "$oc_v" in',
+    "      \"\"|*[!0-9]*) ;;",
+    "      *) oc_cur_val=$oc_v ;;",
+    "    esac",
+    "  fi",
+    "fi",
+    'oc_max_vals=""',
+    'oc_high_vals=""',
+    "while :; do",
+    '  oc_dir="$oc_cg_root$oc_walk"',
+    '  if [ -r "$oc_dir/memory.max" ]; then',
+    '    oc_v=""',
+    '    IFS="$oc_ws" read -r oc_v < "$oc_dir/memory.max" 2>/dev/null || true',
+    '    case "$oc_v" in',
+    "      \"\"|*[!0-9]*) ;;",
+    '      *) oc_max_vals="$oc_max_vals $oc_v" ;;',
+    "    esac",
+    "  fi",
+    '  if [ -r "$oc_dir/memory.high" ]; then',
+    '    oc_v=""',
+    '    IFS="$oc_ws" read -r oc_v < "$oc_dir/memory.high" 2>/dev/null || true',
+    '    case "$oc_v" in',
+    "      \"\"|*[!0-9]*) ;;",
+    '      *) oc_high_vals="$oc_high_vals $oc_v" ;;',
+    "    esac",
+    "  fi",
+    '  [ -n "$oc_walk" ] || break',
+    "  oc_next=${oc_walk%/*}",
+    '  [ "$oc_next" != "$oc_walk" ] || break',
+    "  oc_walk=$oc_next",
+    "done",
+    "oc_mem_src=/dev/null",
+    'if [ -r "$oc_meminfo" ]; then oc_mem_src=$oc_meminfo; fi',
+    "oc_limits=$(LC_ALL=C awk \\",
+    "  -v mib_bytes=" + MIB + " \\",
+    "  -v max_limit=" + MAX_FINITE_MEMORY_BYTES + " \\",
+    "  -v reserve_bps=" + reserveBps + " \\",
+    "  -v min_reserve_mib=" + minReserveMib + " \\",
+    "  -v min_max_mib=" + minMaxMib + " \\",
+    "  -v high_bps=" + highBps + " \\",
+    '  -v max_vals="$oc_max_vals" \\',
+    '  -v high_vals="$oc_high_vals" \\',
+    '  -v cur_val="$oc_cur_val" \\',
+    "  " + shQuote(TASK_MEMORY_AWK) + ' "$oc_mem_src" 2>/dev/null || true)',
+    '[ -n "$oc_limits" ] || exit 0',
+    "oc_mem_high=${oc_limits%% *}",
+    "oc_mem_max=${oc_limits#* }",
+    'case "$oc_mem_high" in ""|*[!0-9]*) exit 0 ;; esac',
+    'case "$oc_mem_max" in ""|*[!0-9]*) exit 0 ;; esac',
+    '[ "$oc_mem_high" != "$oc_mem_max" ] || exit 0',
+    'systemctl --user set-property --runtime "$oc_slice" MemoryAccounting=yes "MemoryHigh=$oc_mem_high" "MemoryMax=$oc_mem_max" >/dev/null 2>&1 || exit 0',
+  ]
+}
+
+/**
+ * POSIX sh script that configures runtime MemoryHigh/MemoryMax limits on a
+ * single task's systemd user slice when cgroup v2 memory control is delegated.
+ * Never modifies parent slices, system units or persistent config, and exits 0
+ * on any unsupported host or failure.
+ */
+export function buildTaskSliceMemoryScript(
+  taskId: string,
+  opts: TaskSliceMemoryScriptOptions = {},
+): string {
+  const id = assertSafeTaskId(taskId)
+  return taskSliceMemoryLines(id, opts).join("\n")
+}
+
+/** Remove only the runtime memory drop-ins written for a task slice directory. */
+function removeMemoryDropinsLines(dirVar: string, indent: string): string[] {
+  const files = TASK_MEMORY_DROPINS.map((name) => `"$${dirVar}/${name}"`).join(" ")
+  return [
+    indent + "rm -f " + files + " 2>/dev/null || true",
+    indent + `rmdir "$${dirVar}" 2>/dev/null || true`,
+  ]
+}
+
+/**
+ * Wrap a command so it runs inside a task's systemd user slice (with runtime
+ * MemoryHigh/MemoryMax limits when supported) and, when asked, behind the
+ * Docker proxy. macOS has no systemd, so it gets the environment and the plain
+ * command.
  */
 export function wrapCommandInTaskScope(
   taskId: string,
@@ -309,11 +546,22 @@ export function wrapCommandInTaskScope(
     lines.push(command)
     return lines.join("\n")
   }
-  if (opts.dockerProxy) lines.push(...dockerProxySnippet(id))
+  const slice = taskSliceName(id)
+  const systemdGuard = 'if command -v systemd-run >/dev/null 2>&1 && [ -S "/run/user/$(id -u)/bus" ]; then'
+  const memorySubshell = [
+    "  (",
+    ...taskSliceMemoryLines(id).map((line) => "    " + line),
+    "  ) >/dev/null 2>&1 || true",
+  ]
+  // Apply slice limits before booting the proxy so it starts inside the capped slice too.
+  if (opts.dockerProxy) {
+    lines.push(systemdGuard, ...memorySubshell, "fi", ...dockerProxySnippet(id))
+  }
   const quoted = shQuote(command)
+  lines.push(systemdGuard)
+  if (!opts.dockerProxy) lines.push(...memorySubshell)
   lines.push(
-    'if command -v systemd-run >/dev/null 2>&1 && [ -S "/run/user/$(id -u)/bus" ]; then',
-    "  systemd-run --user --quiet --scope --slice=" + taskSliceName(id) + " -- sh -c " + quoted,
+    "  systemd-run --user --quiet --scope --slice=" + slice + " -- sh -c " + quoted,
     "else",
     "  sh -c " + quoted,
     "fi",
@@ -387,10 +635,13 @@ export function buildCgroupCleanupScript(taskId: string, opts: { sweepUnlabelled
   const proxyNeedle = shQuote("OPENCODE_DOCKER_PROXY_TASK=" + id)
   const pidf = "/run/user/$(id -u)/opencode-docker-" + safe + ".pid"
   const sock = "/run/user/$(id -u)/opencode-docker-" + safe + ".sock"
+  const slice = taskSliceName(id)
   const lines = [
-    "systemctl --user stop " + shQuote(taskSliceName(id)) + " 2>/dev/null || true",
+    "systemctl --user stop " + shQuote(slice) + " 2>/dev/null || true",
     "systemctl --user stop " + shQuote(taskProxyUnitName(id)) + " 2>/dev/null || true",
     "systemctl --user reset-failed " + shQuote(taskProxyUnitName(id)) + " 2>/dev/null || true",
+    'ctrl_dir="/run/user/$(id -u)/systemd/user.control/' + slice + '.d"',
+    ...removeMemoryDropinsLines("ctrl_dir", ""),
     "if command -v docker >/dev/null 2>&1; then",
     "  ids=$(docker ps -aq --filter label=opencode.task=" + id + " 2>/dev/null || true)",
     '  if [ -n "$ids" ]; then docker rm -f $ids >/dev/null 2>&1 || true; fi',
@@ -452,6 +703,10 @@ export function buildIdleBoxSweepScript(): string {
     "for unit in $proxy_units; do",
     '  systemctl --user stop "$unit" >/dev/null 2>&1 || true',
     '  systemctl --user reset-failed "$unit" >/dev/null 2>&1 || true',
+    "done",
+    'for d in "/run/user/$(id -u)"/systemd/user.control/opencode-task-*.slice.d; do',
+    '  [ -d "$d" ] || continue',
+    ...removeMemoryDropinsLines("d", "  "),
     "done",
     "if command -v docker >/dev/null 2>&1; then",
     "  ids=$(docker ps -aq --filter label=opencode.task 2>/dev/null || true)",
