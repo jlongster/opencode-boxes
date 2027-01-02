@@ -163,15 +163,21 @@ The 15 s Tier A poll is what makes a box online and pickable, so a poller that s
   newest value it has seen (its own or the shared one). Every Tier A tick ends with `lastPollAtMs = now()` after
   `Promise.allSettled`, so one failing box cannot freeze the timestamp.
 - **Hot-reload forwarding.** `getSharedBroker()` hands out a live proxy that always resolves the process-global
-  registry's current broker for the database path. When a reload loads a new module generation it replaces that
-  entry and stops the old broker; older Locations keep working through the proxy instead of holding a stopped
-  broker that reads fresh SQLite but never polls. If the entry is disposed while a holder is still alive, the
-  next call lazily revives a fresh broker instead of leaving that Location with a dead poller.
-- **Cross-generation holders.** Each `getSharedBroker()` handle registers a symbol in a process-global holder set
-  for its database path, shared by every module generation. A generation swap replaces the entry without
-  resetting that set, so disposing a newer Location's handle keeps the shared poller alive while any older
-  Location still holds it; only the last holder across all generations stops and closes the broker. If an entry
-  is deleted out from under live holders, the next access revives a fresh generation.
+  registry's current broker for the database path. The module generation is keyed by a SHA-256 fingerprint of
+  `server/poller.ts` and its transitive local runtime imports (`Symbol.for`), so per-Location re-evaluations of
+  the same source revision share one live broker (preserving listeners, running shells, and in-flight state).
+  When a newer evaluation loads a changed source revision it replaces that entry and stops the old broker (an
+  earlier evaluation never downgrades a newer one, while a freshly evaluated rollback replaces it); older
+  Locations keep working through the proxy instead of holding a stopped broker that reads fresh SQLite but never
+  polls. If the entry is disposed while a holder is still alive, the next call lazily revives a fresh broker
+  instead of leaving that Location with a dead poller.
+- **Cross-generation holders and listeners.** Each `getSharedBroker()` handle registers a symbol in a
+  process-global holder set for its database path, shared by every module generation. A generation swap replaces
+  the entry without resetting that set, so disposing a newer Location's handle keeps the shared poller alive
+  while any older Location still holds it; only the last holder across all generations stops and closes the
+  broker. `onChange` listeners registered through the shared proxy are likewise tracked per database path: a
+  swap or revival detaches them from the old broker and attaches them to the live one, their original
+  unsubscribe callbacks remove them from whichever broker is live, and releasing the last holder clears them.
 - **Timer self-heal.** If anything stops a `poll: true` shared broker's timer while holders remain (a stale
   `stop()`, a disposed generation), the next broker access restarts it, so `boxes.list` / `boxes.pick` /
   `boxes.run` cannot be stranded on `poll_stall_reason: "poll timer stopped"`.
@@ -226,7 +232,7 @@ The 15 s Tier A poll is what makes a box online and pickable, so a poller that s
 | **Child / grandchild session shells** | Count identically to the owner session's own shells for manual `pick` leases, using cached `GET /api/session/:id` `parentID` lineage (depth ≤ 16). |
 | **`boxes.run` task whose bound shell exited** | Single-shell scope: releases immediately on bound shell exit (0 grace), regardless of unrelated session shells on the box. |
 | **Silently exited shell (lost `shell.exited` event)** | Discovered by `reapTasks()` via `GET /api/shell/:id`. For manual `pick`, the 15-minute grace starts when the reaper observes the exit. For `boxes.run`, it releases immediately. |
-| **Legacy pre-upgrade leases (`grace_sec IS NULL`)** | Ignore old far-future `lease_expires_at_ms`. Apply `DEFAULT_GRACE_SEC` (900 s), checking `opencode-task-<id>.slice`, `OPENCODE_TASK_ID`, and active non-probe `opencode-worker` child processes before expiring. |
+| **Legacy pre-upgrade leases (`grace_sec IS NULL`)** | Ignore old far-future `lease_expires_at_ms`. Apply `DEFAULT_GRACE_SEC` (900 s), checking `opencode-task-<id>.slice`, `OPENCODE_TASK_ID`, and active non-probe `opencode-link` or `opencode-worker` child processes before expiring. |
 
 ## Cgroup & Docker Wrapping
 
@@ -245,7 +251,7 @@ The 15 s Tier A poll is what makes a box online and pickable, so a poller that s
 - **Docker proxy (`server/docker-proxy.ts`):** a tiny zero-dep Bun Unix-socket HTTP proxy started per task at `/run/user/<uid>/opencode-docker-<id>.sock` forwarding to `/var/run/docker.sock`. On Linux it runs as its own transient service `opencode-task-<id>-proxy.service` **inside** the task's slice, with `OPENCODE_TASK_ID` stripped and `OPENCODE_DOCKER_PROXY_TASK=<id>` set instead; it is excluded from liveness and cleanup kills it with the slice. When `systemd --user` is unavailable it is started with `nohup` and its pid is kept in `/run/user/<uid>/opencode-docker-<id>.pid`; a stale socket without a live pid is cleaned and the proxy booted again. It injects `Labels["opencode.task"] = "<id>"` on container, network, and volume creation (`POST .../containers/create`, `.../networks/create`, `.../volumes/create`), and sets `HostConfig.CgroupParent` when configured. Task shells receive `DOCKER_HOST=unix:///run/user/<uid>/opencode-docker-<id>.sock` and `TESTCONTAINERS_RYUK_DISABLED=true` (no Ryuk).
 - **Hook coverage:**
   - `boxes.run` wraps commands directly before `POST /api/shell`.
-  - Regular `tools.shell({ workdir: "worker-N:..." })` calls during a manual `pick` are wrapped via `ctx.tool.hook("execute.before")` when the plugin matches the session (or ancestor) to an active lease on `worker-N`. (Requires zero changes to `opencode-worker`.)
+  - Regular `tools.shell({ workdir: "worker-N:..." })` calls during a manual `pick` are wrapped via `ctx.tool.hook("execute.before")` when the plugin matches the session (or ancestor) to an active lease on `worker-N`. (Requires zero changes to `opencode-link` or `opencode-worker`.)
   - Remote `edit`, `write`, `patch`, and `machine.copy` (`machine_copy` effective name, or `machine.copy` on top-level `execute.before`) are tracked via `ctx.tool.hook("execute.before")` and `ctx.tool.hook("execute.after")` (both `completed` and `error` statuses), with `session.tool.success`/`session.tool.failed`, `experimental.job.updated`, `session.deleted`, `session.execution.interrupted`, and `session.execution.failed` clearing calls that end without `execute.after` (while keeping backgrounded Code Mode jobs alive until they settle or the session is deleted).
 
 

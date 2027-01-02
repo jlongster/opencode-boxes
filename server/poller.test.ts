@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 
 import { registerToolHooks } from "../server.ts"
 import { FleetDb } from "./db.ts"
-import { __sharedBrokerRegistryForTests, createBroker, getSharedBroker } from "./poller.ts"
+import { __sharedBrokerHoldersForTests, __sharedBrokerRegistryForTests, createBroker, getSharedBroker } from "./poller.ts"
 import type { BoxTransportRunner, PairedMachineInfo, ShellStatusInfo } from "./transport.ts"
 import { DEFAULT_GRACE_SEC, POLL_STALL_AFTER_MS } from "./types.ts"
 import type { PluginOptions } from "./types.ts"
@@ -1824,6 +1825,541 @@ describe("shared broker", () => {
     expect(() => locationB.broker.db.getBox("local")).toThrow()
 
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  function copyPluginSources(destRoot: string, includeEntry = false): {
+    serverDir: string
+    pollerFile: string
+    entryFile: string | null
+    files: string[]
+  } {
+    const serverDir = path.join(destRoot, "server")
+    mkdirSync(serverDir, { recursive: true })
+    const files: string[] = []
+    for (const name of readdirSync(import.meta.dir)) {
+      if (!name.endsWith(".ts") || name.endsWith(".test.ts")) continue
+      const dest = path.join(serverDir, name)
+      copyFileSync(path.join(import.meta.dir, name), dest)
+      files.push(dest)
+    }
+    let entryFile: string | null = null
+    if (includeEntry) {
+      entryFile = path.join(destRoot, "server.ts")
+      copyFileSync(path.resolve(import.meta.dir, "..", "server.ts"), entryFile)
+      files.push(entryFile)
+    }
+    return { serverDir, pollerFile: path.join(serverDir, "poller.ts"), entryFile, files }
+  }
+
+  function evictCache(files: readonly string[]): void {
+    for (const file of files) delete require.cache[file]
+  }
+
+  function sharedListenersForTests(): Map<string, unknown> | undefined {
+    return (globalThis as unknown as Record<string, unknown>).__opencodeMachinesListeners as
+      | Map<string, unknown>
+      | undefined
+  }
+
+  test("re-evaluating the same source revision shares one broker and preserves listeners, shells, and in-flight state", async () => {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "poller-shared-same-")))
+    const copied = copyPluginSources(path.join(dir, "plugin"))
+    const querySpec = copied.pollerFile + "?__opencode_reload=2"
+    const dbPath = path.join(dir, "fleet.db")
+    const key = path.resolve(dbPath)
+    const opts: PluginOptions = {
+      dbPath,
+      poll: false,
+      boxesFile: path.join(dir, "missing-boxes.json"),
+      serverUrl: "http://127.0.0.1:9",
+    }
+    const registry = __sharedBrokerRegistryForTests()
+    const holders = __sharedBrokerHoldersForTests()
+    const handles: Array<{ releaseRef(): void }> = []
+    let waiting: Promise<any> | null = null
+    try {
+      const mod1 = await import(pathToFileURL(copied.pollerFile).href)
+      const loc1 = mod1.getSharedBroker(opts)
+      handles.push(loc1)
+      const firstEntry = registry.get(key)!
+      expect(firstEntry).toBeDefined()
+      expect(Symbol.keyFor(firstEntry.gen!)).toMatch(/^opencode-machines-broker-gen:[0-9a-f]{64}$/)
+
+      let stopCalls = 0
+      const origStop = firstEntry.broker.stop
+      firstEntry.broker.stop = () => {
+        stopCalls += 1
+        origStop()
+      }
+
+      let loc1Changes = 0
+      const off1 = loc1.broker.onChange(() => {
+        loc1Changes += 1
+      })
+
+      const box = loc1.broker.register({ key: "worker-1", transport: "paired" })
+      const task = loc1.broker.db.claimTask({
+        boxId: box.id,
+        title: "manual work",
+        ownerSession: "ses_owner",
+        graceSec: 600,
+        nowMs: Date.now() - 2_000,
+      }).task
+      loc1.broker.handleShellEvent("created", { id: "sh_live", sessionID: "ses_owner", cwd: "worker-1:~/projects" })
+      expect(
+        await loc1.broker.beginToolActivity({ callId: "call_live", sessionId: "ses_owner", boxKeys: ["worker-1"] }),
+      ).toEqual([task.id])
+      waiting = loc1.broker.pickOrWait({ title: "queued", caller_session: "ses_wait", queue: true, queue_wait_ms: 60_000 })
+      const waitId = loc1.broker.listWaitQueue()[0]!.id
+
+      // Location 2: evict the whole module graph from require.cache (Bun plugin loader).
+      evictCache(copied.files)
+      const mod2 = await import(pathToFileURL(copied.pollerFile).href)
+      expect(mod2.getSharedBroker).not.toBe(mod1.getSharedBroker)
+      const loc2 = mod2.getSharedBroker(opts)
+      handles.push(loc2)
+
+      // Location 3: reload query string (Node-style cache busting).
+      const mod3 = await import(querySpec)
+      expect(mod3.getSharedBroker).not.toBe(mod2.getSharedBroker)
+      const loc3 = mod3.getSharedBroker(opts)
+      handles.push(loc3)
+
+      // Location 4: editing a file outside poller.ts's import graph must not swap the broker.
+      const rpcFile = path.join(copied.serverDir, "rpc.ts")
+      writeFileSync(rpcFile, readFileSync(rpcFile, "utf8") + "\n// unrelated edit\n")
+      evictCache(copied.files)
+      const mod4 = await import(pathToFileURL(copied.pollerFile).href)
+      expect(mod4.getSharedBroker).not.toBe(mod3.getSharedBroker)
+      const loc4 = mod4.getSharedBroker(opts)
+      handles.push(loc4)
+
+      expect(registry.get(key)).toBe(firstEntry)
+      expect(registry.get(key)!.broker).toBe(firstEntry.broker)
+      expect(registry.get(key)!.refs).toBe(4)
+      expect(loc2.broker).toBe(loc1.broker)
+      expect(loc3.broker).toBe(loc1.broker)
+      expect(loc4.broker).toBe(loc1.broker)
+      expect(stopCalls).toBe(0)
+      expect(loc2.broker.listWaitQueue().map((entry: any) => [entry.id, entry.state])).toEqual([[waitId, "attached"]])
+
+      // Existing and new listeners both fire once per mutation without duplication.
+      let loc2Changes = 0
+      const off2 = loc2.broker.onChange(() => {
+        loc2Changes += 1
+      })
+      const before = loc1Changes
+      loc2.broker.register({ key: "worker-2", transport: "ssh", address: "worker-2.example" })
+      expect(loc1Changes - before).toBe(1)
+      expect(loc2Changes).toBe(1)
+
+      // Running shell and in-flight tool activity survived all re-evaluations.
+      loc2.broker.handleShellEvent("exited", { id: "sh_live", exitCode: 7, status: "exited" })
+      expect(loc2.broker.db.getTask(task.id)?.last_exit_code).toBe(7)
+      const claimDuringTool = loc2.broker
+        .snapshot()
+        .boxes.find((b: any) => b.key === "worker-1")!
+        .claims.find((c: any) => c.task_id === task.id)!
+      expect(claimDuringTool.grace_remaining_sec).toBeNull()
+
+      // Omit sessionId/boxKeys so only the preserved in-flight entry can match.
+      expect(await loc2.broker.endToolActivity({ callId: "call_live" })).toEqual([task.id])
+      const claimAfterTool = loc2.broker
+        .snapshot()
+        .boxes.find((b: any) => b.key === "worker-1")!
+        .claims.find((c: any) => c.task_id === task.id)!
+      expect(typeof claimAfterTool.grace_remaining_sec).toBe("number")
+
+      off2()
+      loc2.releaseRef()
+      loc3.releaseRef()
+      loc4.releaseRef()
+      expect(stopCalls).toBe(0)
+      expect(registry.get(key)!.refs).toBe(1)
+
+      off1()
+      expect(sharedListenersForTests()?.has(key) ?? false).toBe(false)
+      loc1.releaseRef()
+      expect(stopCalls).toBe(1)
+      expect(registry.has(key)).toBe(false)
+      expect(holders.has(key)).toBe(false)
+
+      const stoppedWait = await waiting
+      waiting = null
+      expect(stoppedWait.ok).toBe(false)
+      expect(stoppedWait.reason).toBe("broker stopped")
+      expect(stoppedWait.retryable).toBe(true)
+    } finally {
+      for (const handle of handles) {
+        try { handle.releaseRef() } catch {}
+      }
+      if (waiting) await waiting.catch(() => {})
+      evictCache([...copied.files, querySpec])
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("real source upgrades replace once, hand off listeners, ignore stale downgrades, and allow rollbacks", async () => {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "poller-shared-upgrade-")))
+    // Nest under node_modules to verify package installs still fingerprint local dependencies.
+    const copied = copyPluginSources(path.join(dir, "node_modules", "opencode-boxes"))
+    const rankFile = path.join(copied.serverDir, "rank.ts")
+    const origRank = readFileSync(rankFile, "utf8")
+    const origPoller = readFileSync(copied.pollerFile, "utf8")
+    const dbPath = path.join(dir, "fleet.db")
+    const key = path.resolve(dbPath)
+    const opts: PluginOptions = {
+      dbPath,
+      poll: false,
+      boxesFile: path.join(dir, "missing-boxes.json"),
+      serverUrl: "http://127.0.0.1:9",
+    }
+    const registry = __sharedBrokerRegistryForTests()
+    const holders = __sharedBrokerHoldersForTests()
+    const handles: Array<{ releaseRef(): void }> = []
+    const brokers: Array<{ stop(): void; db: { close(): void } }> = []
+    try {
+      const mod1 = await import(pathToFileURL(copied.pollerFile).href)
+      const loc1 = mod1.getSharedBroker(opts)
+      handles.push(loc1)
+      const entry1 = registry.get(key)!
+      brokers.push(entry1.broker)
+
+      let fn1Calls = 0
+      const offBad = loc1.broker.onChange(() => {
+        throw new Error("broken subscriber")
+      })
+      const off1 = loc1.broker.onChange(() => {
+        fn1Calls += 1
+      })
+
+      // Edit a transitive dependency (rank.ts) -> real upgrade to v2.
+      writeFileSync(rankFile, origRank + "\nexport const __upgrade_marker_v2 = 2\n")
+      evictCache(copied.files)
+      const mod2 = await import(pathToFileURL(copied.pollerFile).href)
+      const loc2 = mod2.getSharedBroker(opts)
+      handles.push(loc2)
+      const entry2 = registry.get(key)!
+      brokers.push(entry2.broker)
+
+      expect(entry2).not.toBe(entry1)
+      expect(entry2.broker).not.toBe(entry1.broker)
+      expect(entry2.gen).not.toBe(entry1.gen)
+      expect(entry2.refs).toBe(2)
+      expect((await entry1.broker.pickOrWait({ title: "stopped", queue: true })).reason).toBe("broker stopped")
+
+      // Listener from v1 fires on v2 immediately without touching loc1.broker first,
+      // and is detached from the superseded v1 broker.
+      loc2.broker.register({ key: "w-v2", transport: "ssh", address: "w-v2.example" })
+      expect(fn1Calls).toBe(1)
+      entry1.broker.register({ key: "w-stale", transport: "ssh", address: "w-stale.example" })
+      expect(fn1Calls).toBe(1)
+
+      let fn2Calls = 0
+      const off2 = loc2.broker.onChange(() => {
+        fn2Calls += 1
+      })
+
+      // Another Location loading the same v2 revision shares entry2 without a second swap.
+      evictCache(copied.files)
+      const mod2b = await import(pathToFileURL(copied.pollerFile).href)
+      expect(mod2b.getSharedBroker).not.toBe(mod2.getSharedBroker)
+      const loc2b = mod2b.getSharedBroker(opts)
+      handles.push(loc2b)
+      expect(registry.get(key)).toBe(entry2)
+      expect(entry2.refs).toBe(3)
+
+      // An already-evaluated older module must not downgrade v2 back to v1.
+      const locStale = mod1.getSharedBroker(opts)
+      expect(registry.get(key)).toBe(entry2)
+      expect(entry2.refs).toBe(4)
+      locStale.releaseRef()
+      expect(entry2.refs).toBe(3)
+
+      // Edit poller.ts itself -> real upgrade to v3; both listeners move over.
+      writeFileSync(copied.pollerFile, origPoller + "\nexport const __upgrade_marker_v3 = 3\n")
+      evictCache(copied.files)
+      const mod3 = await import(pathToFileURL(copied.pollerFile).href)
+      const loc3 = mod3.getSharedBroker(opts)
+      handles.push(loc3)
+      const entry3 = registry.get(key)!
+      brokers.push(entry3.broker)
+      expect(entry3).not.toBe(entry2)
+
+      loc3.broker.register({ key: "w-v3", transport: "ssh", address: "w-v3.example" })
+      expect(fn1Calls).toBe(2)
+      expect(fn2Calls).toBe(1)
+
+      // Original unsubscribe callback from v1 removes fn1 from v3 without affecting fn2.
+      off1()
+      off1()
+      offBad()
+      loc3.broker.register({ key: "w-v3b", transport: "ssh", address: "w-v3b.example" })
+      expect(fn1Calls).toBe(2)
+      expect(fn2Calls).toBe(2)
+
+      // A freshly evaluated rollback to v1 sources replaces v3 and keeps fn2 attached.
+      writeFileSync(rankFile, origRank)
+      writeFileSync(copied.pollerFile, origPoller)
+      evictCache(copied.files)
+      const mod4 = await import(pathToFileURL(copied.pollerFile).href)
+      const loc4 = mod4.getSharedBroker(opts)
+      handles.push(loc4)
+      const entry4 = registry.get(key)!
+      brokers.push(entry4.broker)
+      expect(entry4).not.toBe(entry3)
+      expect(entry4.gen).toBe(entry1.gen)
+
+      loc4.broker.register({ key: "w-v1-again", transport: "ssh", address: "w-v1-again.example" })
+      expect(fn2Calls).toBe(3)
+
+      off2()
+      loc2.releaseRef()
+      loc2b.releaseRef()
+      loc3.releaseRef()
+      loc4.releaseRef()
+      expect(registry.get(key)).toBe(entry4)
+      expect(entry4.refs).toBe(1)
+
+      loc1.releaseRef()
+      expect(registry.has(key)).toBe(false)
+      expect(holders.has(key)).toBe(false)
+      expect(sharedListenersForTests()?.has(key) ?? false).toBe(false)
+    } finally {
+      for (const handle of handles) {
+        try { handle.releaseRef() } catch {}
+      }
+      for (const broker of brokers) {
+        try { broker.stop() } catch {}
+        try { broker.db.close() } catch {}
+      }
+      evictCache(copied.files)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("shared listeners follow manual swaps and revivals, clear on last release, and isolate late unsubscribes", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "poller-shared-listeners-"))
+    const dbPath = path.join(dir, "fleet.db")
+    const key = path.resolve(dbPath)
+    const opts: PluginOptions = { dbPath, poll: false, boxesFile: path.join(dir, "missing-boxes.json") }
+    const registry = __sharedBrokerRegistryForTests()
+    const holders = __sharedBrokerHoldersForTests()
+    const extra: Array<ReturnType<typeof createBroker>> = []
+    try {
+      const loc1 = getSharedBroker(opts)
+      const initial = registry.get(key)!
+      extra.push(initial.broker)
+
+      let fn1Calls = 0
+      const off1 = loc1.broker.onChange(() => {
+        fn1Calls += 1
+      })
+
+      // Manual registry replacement re-attaches on next proxy access and detaches the old broker.
+      const swapped = createBroker(opts)
+      extra.push(swapped)
+      registry.set(key, { broker: swapped, refs: initial.refs, gen: initial.gen })
+      loc1.broker.register({ key: "w-swap", transport: "ssh", address: "w-swap.example" })
+      expect(fn1Calls).toBe(1)
+      initial.broker.register({ key: "w-old", transport: "ssh", address: "w-old.example" })
+      expect(fn1Calls).toBe(1)
+
+      // Revival after registry deletion re-attaches existing listeners immediately.
+      registry.delete(key)
+      loc1.broker.register({ key: "w-revived", transport: "ssh", address: "w-revived.example" })
+      expect(fn1Calls).toBe(2)
+
+      // Releasing the last holder without calling off1() drops the listener entry.
+      loc1.releaseRef()
+      expect(registry.has(key)).toBe(false)
+      expect(holders.has(key)).toBe(false)
+      expect(sharedListenersForTests()?.has(key) ?? false).toBe(false)
+
+      // A fresh broker on the same dbPath does not inherit fn1, and a late off1() does not drop fn2.
+      const loc2 = getSharedBroker(opts)
+      let fn2Calls = 0
+      const off2 = loc2.broker.onChange(() => {
+        fn2Calls += 1
+      })
+      off1()
+      loc2.broker.register({ key: "w-fresh", transport: "ssh", address: "w-fresh.example" })
+      expect(fn1Calls).toBe(2)
+      expect(fn2Calls).toBe(1)
+
+      off2()
+      expect(sharedListenersForTests()?.has(key) ?? false).toBe(false)
+      loc2.releaseRef()
+    } finally {
+      for (const broker of extra) {
+        try { broker.stop() } catch {}
+        try { broker.db.close() } catch {}
+      }
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("failed install or upgrade does not leak a holder and keeps a surviving broker usable", async () => {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "poller-shared-fail-")))
+    const holders = __sharedBrokerHoldersForTests()
+    const registry = __sharedBrokerRegistryForTests()
+
+    const copied = copyPluginSources(path.join(dir, "plugin"))
+    const dbPath = path.join(dir, "fleet.db")
+    const key = path.resolve(dbPath)
+    const opts: PluginOptions = { dbPath, poll: false, boxesFile: path.join(dir, "missing-boxes.json") }
+    let loc1: { broker: any; releaseRef(): void } | null = null
+    try {
+      // Initial open failure: parent path is a regular file.
+      const blocker = path.join(dir, "not-a-dir")
+      writeFileSync(blocker, "x")
+      const badDbPath = path.join(blocker, "fleet.db")
+      expect(() => getSharedBroker({ dbPath: badDbPath, poll: false })).toThrow()
+      expect(holders.has(path.resolve(badDbPath))).toBe(false)
+      expect(registry.has(path.resolve(badDbPath))).toBe(false)
+
+      // Upgrade failure: previous broker stays registered, restarted, and subscribed.
+      const mod1 = await import(pathToFileURL(copied.pollerFile).href)
+      loc1 = mod1.getSharedBroker(opts)
+      const entry1 = registry.get(key)!
+      let changes = 0
+      const off1 = loc1!.broker.onChange(() => {
+        changes += 1
+      })
+
+      const src = readFileSync(copied.pollerFile, "utf8")
+      const needle = "const now = opts.now ?? (() => Date.now())"
+      expect(src).toContain(needle)
+      writeFileSync(copied.pollerFile, src.replace(needle, 'throw new Error("upgrade boom")\n  ' + needle))
+      evictCache(copied.files)
+      const modBroken = await import(pathToFileURL(copied.pollerFile).href)
+
+      expect(() => modBroken.getSharedBroker(opts)).toThrow("upgrade boom")
+      expect(registry.get(key)).toBe(entry1)
+      expect(holders.get(key)?.size).toBe(1)
+
+      // Previous broker was restarted (not left permanently stopped) and still notifies loc1.
+      const waitRes = await loc1!.broker.pickOrWait({ title: "still-live", queue: false })
+      expect(waitRes.reason).not.toBe("broker stopped")
+      loc1!.broker.register({ key: "w-after-fail", transport: "ssh", address: "w-after-fail.example" })
+      expect(changes).toBe(1)
+
+      off1()
+      loc1!.releaseRef()
+      loc1 = null
+      expect(registry.has(key)).toBe(false)
+      expect(holders.has(key)).toBe(false)
+    } finally {
+      try { loc1?.releaseRef() } catch {}
+      evictCache(copied.files)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("plugin.setup shares one broker across re-evaluated Locations and keeps RPC change events on upgrade", async () => {
+    const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "poller-plugin-locs-")))
+    const copied = copyPluginSources(path.join(dir, "plugin"), true)
+    const rankFile = path.join(copied.serverDir, "rank.ts")
+    const dbPath = path.join(dir, "fleet.db")
+    const key = path.resolve(dbPath)
+    const options: PluginOptions = {
+      dbPath,
+      poll: false,
+      boxesFile: path.join(dir, "missing-boxes.json"),
+      serverUrl: "http://127.0.0.1:9",
+    }
+    const registry = __sharedBrokerRegistryForTests()
+    const cleanups: Array<() => Promise<void>> = []
+    const extraBrokers: Array<{ stop(): void; db: { close(): void } }> = []
+
+    const bootLocation = async () => {
+      evictCache(copied.files)
+      const mod = await import(pathToFileURL(copied.entryFile!).href)
+      const emitted: Array<{ name: string; payload: any }> = []
+      let notify: (() => void) | null = null
+      let handlers: any = null
+      const cleanup = await mod.default.setup({
+        options,
+        rpc: {
+          register: async (_def: any, h: any) => {
+            handlers = h
+            return {
+              events: {
+                emit: (name: string, payload: any) => {
+                  emitted.push({ name, payload })
+                  notify?.()
+                  notify = null
+                },
+              },
+            }
+          },
+        },
+      })
+      const waitForEmit = async (count: number) => {
+        const deadline = Date.now() + 2_000
+        while (emitted.length < count) {
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) throw new Error(`timed out waiting for ${count} emitted events (got ${emitted.length})`)
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, remaining)
+            notify = () => {
+              clearTimeout(timer)
+              resolve()
+            }
+          })
+        }
+      }
+      return { cleanup, emitted, handlers, waitForEmit }
+    }
+
+    try {
+      const loc1 = await bootLocation()
+      cleanups.push(loc1.cleanup)
+      const entry1 = registry.get(key)!
+      extraBrokers.push(entry1.broker)
+
+      // Second Location loads the same revision after cache eviction: shares entry1.
+      const loc2 = await bootLocation()
+      cleanups.push(loc2.cleanup)
+      expect(registry.get(key)).toBe(entry1)
+      expect(entry1.refs).toBe(2)
+
+      await loc2.handlers.register({ key: "w-1", transport: "ssh", address: "w-1.example" })
+      await Promise.all([loc1.waitForEmit(1), loc2.waitForEmit(1)])
+      expect(loc1.emitted[0]!.name).toBe("changed")
+      expect(loc2.emitted[0]!.name).toBe("changed")
+
+      // Location 2 reloads onto a real source upgrade while Location 1 stays open.
+      cleanups.pop()
+      await loc2.cleanup()
+      expect(registry.get(key)).toBe(entry1)
+      writeFileSync(rankFile, readFileSync(rankFile, "utf8") + "\nexport const __plugin_upgrade = 1\n")
+      const loc2v2 = await bootLocation()
+      cleanups.push(loc2v2.cleanup)
+      const entry2 = registry.get(key)!
+      extraBrokers.push(entry2.broker)
+      expect(entry2).not.toBe(entry1)
+      expect(entry2.refs).toBe(2)
+
+      await loc2v2.handlers.register({ key: "w-2", transport: "ssh", address: "w-2.example" })
+      await Promise.all([loc1.waitForEmit(2), loc2v2.waitForEmit(1)])
+      expect(loc2.emitted).toHaveLength(1)
+
+      while (cleanups.length > 0) await cleanups.pop()!()
+      expect(registry.has(key)).toBe(false)
+      expect(__sharedBrokerHoldersForTests().has(key)).toBe(false)
+      expect(sharedListenersForTests()?.has(key) ?? false).toBe(false)
+    } finally {
+      while (cleanups.length > 0) {
+        try { await cleanups.pop()!() } catch {}
+      }
+      for (const broker of extraBrokers) {
+        try { broker.stop() } catch {}
+        try { broker.db.close() } catch {}
+      }
+      evictCache(copied.files)
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
